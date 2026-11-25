@@ -264,6 +264,20 @@ export function normalize(raw) {
     null;
 
   const media = extractMediaType(message);
+  const text = extractText(message).trim();
+  // WhatsApp's newer one-time text uses ExtendedTextMessage.viewOnce rather
+  // than a media payload. It can also arrive inside a view-once envelope, so
+  // retain a distinct flag for the capture path instead of treating it as an
+  // empty/failed media event.
+  const inlineViewOnceText = Boolean(inner?.extendedTextMessage?.viewOnce);
+  // Some Baileys/server revisions expose an unavailable one-time fanout as a
+  // stub parameter instead of the normal envelope. Keep that diagnostic event
+  // in the capture pipeline even when it has no recoverable payload.
+  const unavailableViewOnceStub = Array.isArray(raw?.messageStubParameters) &&
+    raw.messageStubParameters.some((value) => /view[_\s-]?once/i.test(String(value || '')));
+  const viewOnce = Boolean(
+    flags.viewOnce || key.isViewOnce || unavailableViewOnceStub || media?.payload?.viewOnce || inlineViewOnceText
+  );
 
   return {
     /** Raw Baileys object — kept so plugins can reach anything we didn't map. */
@@ -277,10 +291,12 @@ export function normalize(raw) {
     isBot: Boolean(key.fromMe),
     groupName: contextInfo?.groupName || null,
     pushName: raw?.pushName || null,
-    text: extractText(message).trim(),
+    text,
     media,
-    /** True from an envelope, a flat media flag, or Baileys' unavailable key marker. */
-    viewOnce: Boolean(flags.viewOnce || key.isViewOnce || media?.payload?.viewOnce),
+    /** True from an envelope, a flat media/text flag, or Baileys' unavailable key marker. */
+    viewOnce,
+    /** A one-time text payload, including text carried by a view-once envelope. */
+    viewOnceText: Boolean(viewOnce && !media && text),
     /** True inside a disappearing-messages chat. */
     ephemeral: flags.ephemeral,
     edited: flags.edited,

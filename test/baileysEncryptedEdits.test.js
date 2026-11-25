@@ -1,4 +1,5 @@
 import { createCipheriv, hkdfSync } from 'node:crypto';
+import fs from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -67,6 +68,48 @@ const lidMapping = {
   async getLIDForPN() { return null; },
   async getPNForLID() { return null; },
 };
+
+test('Baileys preserves a withheld view-once fanout as an observable marker', async () => {
+  const decoded = decryptMessageNode({
+    attrs: { id: 'VIEW-ONCE-FANOUT', from: SENDER, t: '1760000000' },
+    content: [{ tag: 'unavailable', attrs: { type: 'view_once_unavailable_fanout' } }],
+  }, ME, undefined, { lidMapping }, logger);
+
+  await decoded.decrypt();
+  assert.equal(decoded.fullMessage.key.isViewOnce, true);
+  assert.equal(decoded.fullMessage.message, undefined, 'the server did not send recoverable content');
+  assert.equal(
+    decoded.fullMessage.messageStubType,
+    undefined,
+    'the marker must avoid Baileys rc14’s generic ciphertext early-return route'
+  );
+});
+
+test('Baileys receiver fallback ACKs and upserts a withheld view-once marker without a resend request', () => {
+  // `handleMessage` is a private closure in Baileys, so this regression locks
+  // down the version-pinned postinstall contract at its actual receiver site.
+  // The decoder test above exercises the preferred path; this verifies the
+  // fallback that protects a ciphertext-stub form of the same server fanout.
+  const receiver = fs.readFileSync(
+    new URL('../node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js', import.meta.url),
+    'utf8'
+  );
+  const marker = 'Nexus-WA: upsert unavailable view-once marker';
+  const start = receiver.indexOf(marker);
+  assert.ok(start >= 0, 'the receiver-level marker fallback must be installed');
+  const section = receiver.slice(start, receiver.indexOf('const messageAge', start));
+
+  assert.match(section, /msg\.key\.isViewOnce = true/);
+  assert.match(section, /delete msg\.messageStubType/);
+  assert.match(section, /delete msg\.messageStubParameters/);
+  assert.match(section, /await upsertMessage\(msg, node\.attrs\.offline \? 'append' : 'notify'\)/);
+  assert.match(section, /return sendMessageAck\(node\)/);
+  assert.doesNotMatch(section, /requestPlaceholderResend/);
+  assert.ok(
+    section.indexOf('await upsertMessage') < section.indexOf('return sendMessageAck'),
+    'the marker must enter messages.upsert before the branch returns after its ACK'
+  );
+});
 
 test('Baileys preserves the outer message secret while unwrapping device-sent messages', async () => {
   const encoded = proto.Message.encode({

@@ -138,7 +138,28 @@ test('linked main account can issue one .imagine prompt in a group', async () =>
 test('linked main account can use .calc in another chat without opening normal outgoing commands', async () => {
   const { socket, send } = await setup();
   await send('.calc 6 * 7', { jid: GROUP, fromMe: true, id: 'self-calc' });
-  assert.equal(socket.outbox.at(-1).text, '🧮 *Equation Solved--Calc*\n\n42');
+  assert.equal(
+    socket.outbox.at(-1).text,
+    '🧮 Equation Solved Using Calc\n\n❓ *Question*\n6 * 7\n\n✅ *Answer*\n*42*'
+  );
+});
+
+test('.intro is owner-only and sends the exact Nexus introduction in any invoking chat', async () => {
+  const { socket, send, config } = await setup();
+  const introduction = "Hi! Myself Nexus. I am a Whatsapp Bot created by Mubashir. I can help Mubashir see Once view messages, Edited messages, Deleted messages. He can also use Calculator and AI inside the chat. Isn't that crazy?";
+
+  await send('.intro', { jid: GROUP, from: BOB, id: 'guest-intro' });
+  assert.equal(socket.outbox.length, 0, 'a non-owner must not trigger the introduction');
+
+  await send('.intro', { jid: GROUP, from: OWNER, id: 'owner-intro' });
+  assert.equal(socket.outbox.at(-1).text, introduction);
+  assert.equal(socket.outbox.at(-1).quoted, true, 'the introduction stays tied to the owner command');
+
+  // If the linked WhatsApp account is itself configured as an owner, it can
+  // introduce Nexus in another chat without unlocking normal outgoing commands.
+  config.safety.ownerJids.push(MAIN);
+  await send('.intro', { jid: GROUP, fromMe: true, id: 'linked-owner-intro' });
+  assert.equal(socket.outbox.at(-1).text, introduction);
 });
 
 test('public users cannot request cached multi-message history', async () => {

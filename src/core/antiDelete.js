@@ -43,6 +43,20 @@ function actorAlternate(key, hasParticipant) {
 }
 
 /**
+ * Community revokes can carry the target as a MessageKey rather than stanzaId.
+ * Both are WhatsApp-supplied identifiers for the same deleted message; never
+ * fall back to the revoke event's own key, which would fabricate a cache miss.
+ */
+function revokeTargetId(protocolMessage) {
+  return firstAddress(
+    protocolMessage?.stanzaId,
+    protocolMessage?.key?.id,
+    protocolMessage?.messageKey?.id,
+    protocolMessage?.targetMessageKey?.id
+  );
+}
+
+/**
  * Pull the revoked stanza id out of any of the three shapes.
  * @returns {string|null}
  */
@@ -52,13 +66,12 @@ export function extractRevoke(payload = {}) {
 
   const proto = message?.protocolMessage;
   if (proto && (proto.type === PROTOCOL_REVOKE || proto.type === 'REVOKE')) {
-    // `stanzaId` is the deleted message; `key.id` is the revoke itself.
-    return proto.stanzaId || null;
+    return revokeTargetId(proto);
   }
 
   // Nested one level deeper in some builds.
   const inner = message?.protocolMessage?.protocolMessage;
-  if (inner?.stanzaId) return inner.stanzaId;
+  if (inner) return revokeTargetId(inner);
 
   const stub = update.messageStubType ?? payload.messageStubType;
   const isRevoke =

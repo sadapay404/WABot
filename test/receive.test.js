@@ -98,14 +98,52 @@ test('.receive phone selector reports text, voice notes and view-once media only
   assert.match(report, /Ayesha/);
   assert.match(report, /Please bring the documents/);
   assert.match(report, /voice note/);
-  assert.match(report, /Unavailable because ViewOnce/);
-  assert.match(report, /exceeds the 16 MB per-file limit/);
+  assert.match(report, /View-once media · unavailable/);
+  assert.match(report, /exceed 16 MB/);
+  assert.doesNotMatch(report, /Read-only cache lookup|cached inbound message/);
   assert.equal(sent.length, 1, 'only the voice note is attached; view-once and large media are skipped');
   assert.deepEqual(downloads, ['R-VOICE'], 'oversized media is rejected before download; archived view-once bytes use local storage');
   assert.ok(sent.every((item) => item.jid === OWNER), 'no message is sent to the source chat');
   assert.equal(sent.find((item) => item.content.audio)?.content.ptt, true);
   assert.ok(!sent.some((item) => item.content.image), 'view-once media is never forwarded by .receive');
   assert.equal(ctx.readCount(), 0, 'the receiver never invokes readMessages');
+});
+
+test('.receive all-chat output is chronological, compact, and never exposes a raw group JID', async () => {
+  const db = await getMemoryDb();
+  const cache = new MessageCache(db, quiet);
+  const contacts = new ContactStore(db, quiet);
+  contacts.upsert({ id: PN, name: 'Ayesha' });
+  const group = '120363000000000000@g.us';
+  const now = Date.UTC(2026, 9, 10, 10, 0);
+  store(cache, { id: 'ALL-1', chat: BOB, alt: null, text: 'First message.', ts: now });
+  store(cache, { id: 'ALL-2', chat: group, alt: null, text: 'Community reply.', ts: now + 1_000 });
+  store(cache, { id: 'ALL-3', chat: PN, alt: null, text: 'Third message.', ts: now + 2_000 });
+  const ownCommunityReply = {
+    key: { id: 'ALL-OWN', remoteJid: group, participant: SELF, fromMe: true },
+    messageTimestamp: Math.floor((now + 3_000) / 1_000),
+    message: { conversation: 'My own community reply.' },
+  };
+  cache.store(ownCommunityReply, normalize(ownCommunityReply), SELF);
+  assert.equal(db.prepare('SELECT from_me FROM message_cache WHERE id = ?').get('ALL-OWN').from_me, 1);
+  // Pre-direction legacy group rows are deliberately unknown rather than
+  // guessed inbound, so an old own group reply cannot leak into .receive.
+  store(cache, { id: 'ALL-UNKNOWN', chat: group, alt: null, text: 'Unverified legacy direction.', ts: now + 4_000 });
+  db.prepare('UPDATE message_cache SET from_me = -1 WHERE id = ?').run('ALL-UNKNOWN');
+  const inbox = new MessageInbox({ db, cache, mediaStore: null, socket: {}, logger: quiet });
+  const replies = [];
+  const ctx = context({ args: [], db, inbox, contacts, replies, sent: [], config: testConfig() });
+
+  await receivePlugin.execute(ctx);
+  const report = replies.at(-1);
+  assert.match(report, /📥 \*Recent messages\*/);
+  assert.match(report, /All chats · 3 cached item\(s\) · oldest → newest/);
+  assert.match(report, /\*1\. \+15550002222\*/);
+  assert.match(report, /\*2\. Group chat\*/);
+  assert.match(report, /\*3\. Ayesha\*/);
+  assert.ok(report.indexOf('First message.') < report.indexOf('Community reply.'));
+  assert.ok(report.indexOf('Community reply.') < report.indexOf('Third message.'));
+  assert.doesNotMatch(report, /120363000000000000@g\.us|My own community reply\.|Unverified legacy direction\.|cached inbound message|Read-only cache lookup/);
 });
 
 test('.receive accepts an exact multiword persistent name and requires an owner choice for partial names without read receipts', async () => {
@@ -169,14 +207,14 @@ test('.receive unread reports chat-level state without labeling cached previews 
   await receivePlugin.execute(ctx);
   const report = replies.join('\n');
 
-  assert.match(report, /WhatsApp reports 2 unread/);
+  assert.match(report, /2 unread/);
   assert.match(report, /Cached preview one/);
   assert.match(report, /Cached preview two/);
   assert.doesNotMatch(report, /Already read earlier/);
-  assert.match(report, /not individually identified as unread/);
-  assert.match(report, /not confirmed unread messages/);
-  assert.match(report, /exact unread message IDs/);
-  assert.match(report, /unknown synced unread count/);
+  assert.match(report, /chat-level; previews are not individually verified/);
+  assert.match(report, /text-only · media skipped/);
+  assert.match(report, /unknown unread state/);
+  assert.doesNotMatch(report, /showing .*latest cached inbound|exact unread message IDs/);
   assert.equal(sent.length, 0, 'unread mode never forwards media without an exact unread message ID');
   assert.equal(mediaReads, 0);
   assert.equal(ctx.readCount(), 0);

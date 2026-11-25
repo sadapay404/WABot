@@ -211,17 +211,25 @@ export class Dispatcher {
       const firstArg = String(parsed.args?.[0] || '').toLowerCase();
       // Outgoing messages normally remain inert: that is the loop-prevention
       // boundary. The narrow built-in exception is a newly sent `.ai`/`.gpt`
-      // question (including deliberate `.ai <n>` context), `.calc`, or one
-      // explicit `.imagine` prompt from the linked account. Owner-only AI
-      // administration remains controller-only.
+      // question (including deliberate `.ai <n>` context), `.calc`, one
+      // explicit `.imagine` prompt, or `.intro` from the configured owner on
+      // the linked account. Owner-only AI administration remains
+      // controller-only; no general outgoing-command escape hatch exists.
+      const linkedAccountIsOwner = Boolean(
+        msg.isBot && this.isOwner(socket?.user?.id, socket?.user?.lid)
+      );
       const selfIssuedAi = Boolean(
         msg.isBot &&
         !isSelfChat &&
         this.config.isLive &&
-        parsed.args.length &&
-        ((candidate?.name === 'ai' && !['-check-', '-blist-', '-wlist-'].includes(firstArg)) ||
-          candidate?.name === 'calc' ||
-          candidate?.name === 'imagine')
+        (
+          (parsed.args.length && (
+            (candidate?.name === 'ai' && !['-check-', '-blist-', '-wlist-'].includes(firstArg)) ||
+            candidate?.name === 'calc' ||
+            candidate?.name === 'imagine'
+          )) ||
+          (candidate?.name === 'intro' && linkedAccountIsOwner)
+        )
       );
       if (msg.isBot && !isSelfChat) {
         if (!selfIssuedAi) return;
@@ -233,7 +241,11 @@ export class Dispatcher {
       // Never execute these as phone-entered self-chat commands.
       if (isFromSelfChat && msg.upsertType && msg.upsertType !== 'notify') return;
 
-      const isOwner = this.isOwner(msg.sender, msg.senderAlt);
+      // For the narrow outbound exceptions above, normalisation names the
+      // destination chat as `sender`; authorise the linked account itself so
+      // an owner can use `.intro` in any chat without opening other outgoing
+      // owner commands.
+      const isOwner = this.isOwner(msg.sender, msg.senderAlt) || linkedAccountIsOwner;
       // Any explicitly owner-only command may be used in the owner's own
       // “You” chat. Echo tracking and the notify-vs-append guard above still
       // prevent our replies/history from replaying as commands.
@@ -394,8 +406,8 @@ export class Dispatcher {
       text: parsed.argsRaw,
       command: parsed.command,
       isOwner,
-      // True only for the narrowly allowed live `.ai` command sent from the
-      // linked main account to another chat.
+      // True only for the narrowly allowed live commands sent from the linked
+      // main account to another chat (`.ai`, `.calc`, `.imagine`, or owner `.intro`).
       isSelfIssued,
       isGroup: msg.isGroup,
       sender: msg.sender,

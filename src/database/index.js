@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS message_cache (
   chat_jid       TEXT    NOT NULL,
   chat_jid_alt   TEXT,
   sender_jid     TEXT,
+  from_me        INTEGER NOT NULL DEFAULT -1,
   kind           TEXT    NOT NULL,
   text           TEXT,
   media_mimetype TEXT,
@@ -149,6 +150,8 @@ CREATE TABLE IF NOT EXISTS view_once (
   media_path     TEXT,
   media_bytes    INTEGER,
   mimetype       TEXT,
+  status         TEXT    NOT NULL DEFAULT 'pending',
+  error          TEXT,
   captured_at    INTEGER NOT NULL,
   forwarded      INTEGER NOT NULL DEFAULT 0
 );
@@ -459,6 +462,22 @@ function migrate(db, logger) {
     logger?.child?.({ scope: 'db' })?.info('migrated cached chat identity aliases');
   }
 
+  // Community messages authored by the linked account must be retained for
+  // anti-delete recovery, while inbox/search views remain inbound-only. Legacy
+  // rows do not carry a direction; only rows demonstrably not from the linked
+  // account are marked inbound. Ambiguous group rows stay -1 and are never
+  // shown as received content merely because their direction was unavailable.
+  if (addColumnIfMissing(db, 'message_cache', 'from_me', 'INTEGER NOT NULL DEFAULT -1')) {
+    db.exec(`
+      UPDATE message_cache
+         SET from_me = 0
+       WHERE chat_jid NOT LIKE '%@g.us'
+          OR (sender_jid IS NOT NULL AND sender_jid <> chat_jid)
+    `);
+    logger?.child?.({ scope: 'db' })?.info('migrated message cache direction');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_cache_inbound ON message_cache(from_me, ts DESC)');
+
   // Seed selected-chat AI context with inbound text already captured by older
   // builds. New outgoing messages are added by MessageCache from this version.
   try {
@@ -479,6 +498,23 @@ function migrate(db, logger) {
       addColumnIfMissing(db, 'webhooks', 'last_error', 'TEXT')) {
     logger?.child?.({ scope: 'db' })?.info('migrated webhooks table (failure tracking)');
   }
+
+  // Persist the capture outcome so `.viewonce` can distinguish saved content
+  // from WhatsApp's marker-only fanout after a restart. Old zero-byte rows are
+  // conservatively labelled unavailable; their content was never stored.
+  if (addColumnIfMissing(db, 'view_once', 'status', "TEXT NOT NULL DEFAULT 'pending'")) {
+    db.exec(`
+      UPDATE view_once
+         SET status = CASE
+           WHEN media_bytes > 0 THEN 'captured'
+           WHEN kind = 'text' AND caption IS NOT NULL AND TRIM(caption) <> '' THEN 'captured'
+           ELSE 'unavailable'
+         END
+       WHERE status = 'pending'
+    `);
+    logger?.child?.({ scope: 'db' })?.info('migrated view-once capture outcomes');
+  }
+  addColumnIfMissing(db, 'view_once', 'error', 'TEXT');
 
   // message_cache uses an implicit rowid; FTS5 external content needs it.
   fts = ensureFts(db, logger);

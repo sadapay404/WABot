@@ -286,7 +286,7 @@ test('backup: round-trips session and database under one passphrase', async () =
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nwb-'));
   const sessionDir = path.join(tmp, 'auth');
   fs.mkdirSync(sessionDir, { recursive: true });
-  fs.writeFileSync(path.join(sessionDir, 'creds.json'), '{"noiseKey":"abc"}');
+  fs.writeFileSync(path.join(sessionDir, 'creds.json'), '{"testOnlyKey":"abc"}');
   const dbPath = path.join(tmp, 'nexus.db');
   fs.writeFileSync(dbPath, 'fake-db-bytes');
 
@@ -299,13 +299,13 @@ test('backup: round-trips session and database under one passphrase', async () =
   // The blob must not contain the plaintext credentials.
   const blob = fs.readFileSync(file);
   assert.equal(blob.subarray(0, 6).toString(), 'NEXWA1', 'magic header');
-  assert.ok(!blob.includes(Buffer.from('noiseKey')), 'plaintext must not appear in the blob');
+  assert.ok(!blob.includes(Buffer.from('testOnlyKey')), 'plaintext must not appear in the blob');
 
   // Wipe, then restore.
   fs.rmSync(sessionDir, { recursive: true, force: true });
   fs.writeFileSync(dbPath, '');
   b.restore(file, 'correct horse battery');
-  assert.equal(fs.readFileSync(path.join(sessionDir, 'creds.json'), 'utf8'), '{"noiseKey":"abc"}');
+  assert.equal(fs.readFileSync(path.join(sessionDir, 'creds.json'), 'utf8'), '{"testOnlyKey":"abc"}');
   assert.equal(fs.readFileSync(dbPath, 'utf8'), 'fake-db-bytes');
 });
 
@@ -348,7 +348,7 @@ test('backup: a wrong passphrase fails without revealing which half was wrong', 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nwb-'));
   const sessionDir = path.join(tmp, 'auth');
   fs.mkdirSync(sessionDir, { recursive: true });
-  fs.writeFileSync(path.join(sessionDir, 'creds.json'), '{"noiseKey":"abc"}');
+  fs.writeFileSync(path.join(sessionDir, 'creds.json'), '{"testOnlyKey":"abc"}');
   const dbPath = path.join(tmp, 'nexus.db');
   fs.writeFileSync(dbPath, 'fake-db-bytes');
 
@@ -760,6 +760,7 @@ test('view-once: captured, archived and forwarded to the self-chat', async () =>
   const row = db.prepare('SELECT * FROM view_once WHERE stanza_id = ?').get('VO1');
   assert.ok(row, 'view-once row persisted');
   assert.equal(row.sender_jid, MOM);
+  assert.equal(row.status, 'captured');
 
   const alert = socket.sent.find((s) => /View-once/i.test(s.content.text || ''));
   assert.ok(alert, 'an alert must reach the self-chat');
@@ -838,7 +839,10 @@ test('view-once: Baileys unavailable marker is recorded and reported', async () 
   const result = await capture.onMessage(raw, msg);
   assert.equal(result.status, 'unavailable');
   assert.equal(capture.stats.unavailable, 1);
-  assert.ok(db.prepare('SELECT * FROM view_once WHERE stanza_id = ?').get('VO3'));
+  const row = db.prepare('SELECT * FROM view_once WHERE stanza_id = ?').get('VO3');
+  assert.ok(row);
+  assert.equal(row.status, 'unavailable');
+  assert.match(row.error, /without content/i);
   const alert = socket.sent.find((s) => /View-once/i.test(s.content.text || ''));
   assert.ok(alert, 'the event alert is sent despite missing media');
   assert.equal(alert.jid, SELF);
@@ -886,6 +890,135 @@ test('view-once: a replayed unavailable marker is persisted and alerted exactly 
   assert.equal(capture.stats.unavailable, 1);
   assert.equal(socket.sent.filter((entry) => /View-once/i.test(entry.content.text || '')).length, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM view_once WHERE stanza_id = ?').get('VO-REPLAY').count, 1);
+});
+
+test('view-once: one-time text is captured and alerted without a media download', async () => {
+  const db = await getMemoryDb();
+  const socket = fakeSocket();
+  const capture = new ViewOnceCapture({
+    socket, db, contacts: new ContactStore(db, quiet), registry: null,
+    mediaStore: null, logger: quiet, config: rigConfig(),
+  });
+  const raw = {
+    key: { remoteJid: MOM, fromMe: false, id: 'VO-TEXT-DIRECT' },
+    pushName: 'Mom',
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    message: {
+      viewOnceMessageV2Extension: {
+        message: { extendedTextMessage: { text: 'This text should disappear after one view.' } },
+      },
+    },
+  };
+  const { normalize } = await import('../src/core/message.js');
+  const msg = normalize(raw);
+  assert.equal(msg.viewOnce, true);
+  assert.equal(msg.viewOnceText, true);
+  assert.equal(msg.media, null);
+
+  const result = await capture.onMessage(raw, msg);
+  assert.equal(result.status, 'captured');
+  assert.equal(result.kind, 'text');
+  assert.equal(result.mediaBytes, 0);
+  const row = db.prepare('SELECT * FROM view_once WHERE stanza_id = ?').get('VO-TEXT-DIRECT');
+  assert.equal(row.kind, 'text');
+  assert.equal(row.status, 'captured');
+  assert.equal(row.caption, 'This text should disappear after one view.');
+  assert.equal(socket.sent.length, 1, 'text is carried by the alert rather than an attachment');
+  assert.match(socket.sent[0].content.text, /View-once text/);
+  assert.match(socket.sent[0].content.text, /This text should disappear after one view/);
+  assert.match(socket.sent[0].content.text, /Captured one-time text is shown above/);
+});
+
+test('view-once: owner 👀 recovers quoted one-time text after a marker-only event', async () => {
+  const db = await getMemoryDb();
+  const socket = fakeSocket();
+  const cache = new MessageCache(db, quiet);
+  const capture = new ViewOnceCapture({
+    socket, db, cache, contacts: new ContactStore(db, quiet), registry: null,
+    mediaStore: null, logger: quiet, config: rigConfig(),
+  });
+  const { normalize } = await import('../src/core/message.js');
+  const marker = {
+    key: { remoteJid: MOM, fromMe: false, id: 'VO-TEXT-QUOTE', isViewOnce: true },
+    messageTimestamp: Math.floor(Date.now() / 1000),
+  };
+  const markerMessage = normalize(marker);
+  cache.store(marker, markerMessage, SELF);
+  assert.equal((await capture.onMessage(marker, markerMessage)).status, 'unavailable');
+
+  const reply = {
+    key: { remoteJid: MOM, fromMe: true, id: 'OWNER-TEXT-QUOTE' },
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    message: {
+      extendedTextMessage: {
+        text: '👀',
+        contextInfo: {
+          stanzaId: 'VO-TEXT-QUOTE',
+          remoteJid: MOM,
+          quotedMessage: {
+            extendedTextMessage: { text: 'Recovered from the once-view text.', viewOnce: true },
+          },
+        },
+      },
+    },
+  };
+
+  const recovered = await capture.onMessage(reply, normalize(reply));
+  assert.equal(recovered.status, 'captured');
+  assert.equal(recovered.kind, 'text');
+  const row = db.prepare('SELECT * FROM view_once WHERE stanza_id = ?').get('VO-TEXT-QUOTE');
+  assert.equal(row.kind, 'text');
+  assert.equal(row.caption, 'Recovered from the once-view text.');
+  assert.equal(socket.sent.length, 2, 'marker and recovered text each produce one alert');
+  assert.match(socket.sent.at(-1).content.text, /Recovered from the once-view text/);
+  assert.equal(await capture.onMessage(reply, normalize(reply)), null, 'recovered text is not alerted twice');
+});
+
+test('view-once: a configured owner may recover a quoted payload from another chat', async () => {
+  const db = await getMemoryDb();
+  const socket = fakeSocket();
+  const cache = new MessageCache(db, quiet);
+  const owner = '15550007777@s.whatsapp.net';
+  const group = '120363000000000007@g.us';
+  const cfg = rigConfig();
+  cfg.safety.ownerJids = [owner];
+  let downloads = 0;
+  const capture = new ViewOnceCapture({
+    socket, db, cache, contacts: new ContactStore(db, quiet), registry: null,
+    mediaStore: null, logger: quiet, config: cfg,
+    downloader: async () => { downloads++; return Buffer.from('owner-authorized bytes'); },
+  });
+  const { normalize } = await import('../src/core/message.js');
+  const marker = {
+    key: { remoteJid: MOM, fromMe: false, id: 'VO-SPARE-OWNER', isViewOnce: true },
+    messageTimestamp: Math.floor(Date.now() / 1000),
+  };
+  cache.store(marker, normalize(marker), SELF);
+  await capture.onMessage(marker, normalize(marker));
+
+  const quotedMessage = {
+    viewOnceMessageV2: {
+      message: { imageMessage: { mimetype: 'image/jpeg', url: 'https://media.invalid/quoted-owner-image' } },
+    },
+  };
+  const reply = (sender, id) => ({
+    key: { remoteJid: group, participant: sender, fromMe: false, id },
+    message: {
+      extendedTextMessage: {
+        text: '👀',
+        contextInfo: { stanzaId: 'VO-SPARE-OWNER', remoteJid: MOM, quotedMessage },
+      },
+    },
+  });
+
+  assert.equal(await capture.onMessage(reply('15550006666@s.whatsapp.net', 'NON-OWNER-EYES'), normalize(reply('15550006666@s.whatsapp.net', 'NON-OWNER-EYES'))), null);
+  assert.equal(downloads, 0, 'an unconfigured contact cannot cause a quoted download');
+
+  const ownerReply = reply(owner, 'OWNER-EYES');
+  const recovered = await capture.onMessage(ownerReply, normalize(ownerReply));
+  assert.equal(recovered.status, 'captured');
+  assert.equal(downloads, 1);
+  assert.equal(db.prepare('SELECT status FROM view_once WHERE stanza_id = ?').get('VO-SPARE-OWNER').status, 'captured');
 });
 
 test('view-once: owner replies using *, 🤔 or 👀 recover quoted media after a marker-only event', async () => {
@@ -966,7 +1099,7 @@ test('harness: view-once injection produces a message the bot can capture', asyn
   socket.on('messages.upsert', ({ messages }) => {
     seen = messages[0];
   });
-  // A real view-once always carries a media payload, as the harness does.
+  // This media fixture exercises the normal view-once envelope path.
   await socket.inject('secret photo', {
     from: MOM,
     viewOnce: true,

@@ -419,16 +419,25 @@ export class OutboundQueue {
       return;
     }
 
-    this.allowOnce();
     const seconds = Math.ceil(this.loopWindowMs / 1_000);
+    const content = {
+      text:
+        `🛑 Outbound loop breaker engaged.\n\n` +
+        `Blocked similar message ${count} to ${destination} within ${seconds}s. ` +
+        `Further sends are halted. Fix the source, then run ".panic resume" or restart Nexus-WA.\n` +
+        `Message text is not included in this alert.`,
+    };
     try {
-      await withTimeout(this.socket.sendMessage(ownerJid, {
-        text:
-          `🛑 Outbound loop breaker engaged.\n\n` +
-          `Blocked similar message ${count} to ${destination} within ${seconds}s. ` +
-          `Further sends are halted. Fix the source, then run ".panic resume" or restart Nexus-WA.\n` +
-          `Message text is not included in this alert.`,
-      }, { nexusOwnerControl: true, nexusSkipTyping: true }), SEND_TIMEOUT_MS, 'loop-breaker alert');
+      // We are executing from the queue pump itself. Putting this alert back
+      // through the same concurrency-one queue would wait for this method to
+      // return, creating a deadlock until its timeout. A single owner-only
+      // safety alert is therefore sent directly through the currently bound
+      // transport; ordinary outbound traffic remains halted.
+      if (!this.#allowObserveSend({ jid: ownerJid, ownerControl: true })) return;
+      const rawSend = this.rawSendMessage;
+      if (!rawSend) throw new Error('outbound transport is unavailable');
+      this.#notifyBeforeSend(ownerJid, content);
+      await withTimeout(rawSend(ownerJid, content), SEND_TIMEOUT_MS, 'loop-breaker alert');
     } catch (error) {
       this.logger.error(`loop breaker owner alert failed: ${error.message}`);
     }
@@ -565,6 +574,11 @@ export class OutboundQueue {
   }
 
   async #restorePrimaryPhonePresence(socket) {
+    // Baileys rejects global unavailable presence when the linked profile has
+    // no display name and emits a warning for every bot reply. The socket is
+    // already configured not to mark the companion online at connect time, so
+    // skipping this advisory restore is safer and quieter in that case.
+    if (socket?.user && !String(socket.user.name || '').trim()) return;
     try {
       await withAdvisoryTimeout(Promise.resolve(socket?.sendPresenceUpdate?.('unavailable')), PRESENCE_TIMEOUT_MS);
     } catch {

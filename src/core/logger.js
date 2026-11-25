@@ -50,24 +50,47 @@ export function summarizeBaileysFailure(value) {
   return '[Baileys details redacted]';
 }
 
+/**
+ * Baileys emits these as warn/error even though they are expected on an
+ * unofficial multi-device socket: the connection handler already reconnects
+ * after a stream close, and one stale encrypted stanza cannot be decrypted.
+ * Keep them available at debug level without making a healthy console unreadable.
+ */
+export function isRoutineBaileysNoise(args = []) {
+  return args.some(
+    (value) =>
+      typeof value === 'string' &&
+      /(stream errored out|transaction failed, rolling back|failed to decrypt message|no name present, ignoring presence update request)/i.test(value)
+  );
+}
+
 function makeLogger(level = 'info', scope = 'nexus', bindings = {}) {
   const threshold = LEVELS[level] ?? LEVELS.info;
 
   const write = (lvl, args) => {
-    if (LEVELS[lvl] < threshold) return;
-
     // Baileys debug/info payloads can contain protocol frames and registration
     // details. The app emits its own pairing/connection messages separately,
     // so suppress library chatter while retaining concise warnings and errors.
     const isBaileys = scope.split(':').includes('baileys');
     if (isBaileys && LEVELS[lvl] < LEVELS.warn) return;
+
+    // Do not make the console look broken for a recoverable stream reset, an
+    // individual stale encrypted stanza, or an unavailable self-presence call.
+    // These exact messages remain visible when the operator deliberately sets
+    // LOG_LEVEL=debug; all other Baileys warnings/errors are preserved.
+    const effectiveLevel =
+      isBaileys && LEVELS[lvl] >= LEVELS.warn && isRoutineBaileysNoise(args)
+        ? 'debug'
+        : lvl;
+    if (LEVELS[effectiveLevel] < threshold) return;
+
     const safeArgs = isBaileys
       ? args.map((arg) => (typeof arg === 'object' && arg !== null ? summarizeBaileysFailure(arg) : arg))
       : args;
 
     const ts = new Date().toISOString().slice(11, 23);
     const scopeTxt = scope === 'nexus' ? '' : ` ${DIM}[${scope}]${RESET}`;
-    const head = `${DIM}${ts}${RESET} ${COLOR[lvl]}${lvl.toUpperCase().padEnd(5)}${RESET}${scopeTxt}`;
+    const head = `${DIM}${ts}${RESET} ${COLOR[effectiveLevel]}${effectiveLevel.toUpperCase().padEnd(5)}${RESET}${scopeTxt}`;
 
     let line = `${head} `;
     const extras = [];
@@ -76,7 +99,7 @@ function makeLogger(level = 'info', scope = 'nexus', bindings = {}) {
       else if (typeof a === 'object' && a !== null) extras.push(JSON.stringify(a));
       else line += `${a} `;
     }
-    const stream = LEVELS[lvl] >= LEVELS.error ? process.stderr : process.stdout;
+    const stream = LEVELS[effectiveLevel] >= LEVELS.error ? process.stderr : process.stdout;
     stream.write(`${line.trimEnd()}${extras.length ? `\n      ${extras.join('\n      ')}` : ''}\n`);
 
     if (sinks.size) {
@@ -85,7 +108,7 @@ function makeLogger(level = 'info', scope = 'nexus', bindings = {}) {
           a instanceof Error ? a.message : typeof a === 'object' ? JSON.stringify(a) : String(a)
         )
         .join(' ');
-      const entry = { level: lvl, scope, ts, message: plain };
+      const entry = { level: effectiveLevel, scope, ts, message: plain };
       for (const sink of sinks) {
         try {
           sink(entry);

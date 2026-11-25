@@ -84,7 +84,7 @@ will ask you for a card even though every guide says it will not.
 
 ### Commands
 
-56 commands across 23 plugin files. `.help` prints the live, sorted menu and
+57 commands across 24 plugin files. `.help` prints the live, sorted menu and
 attaches the current `commands.md` reference. See the full [sorted command reference](docs/COMMANDS.md)
 for every subcommand, alias, option, and example. **owner** means it is refused
 unless the sender is in `OWNER_JIDS`.
@@ -98,6 +98,7 @@ unless the sender is in `OWNER_JIDS`.
 | `.health` | owner | mode, uptime, sessions, queue, watcher stats |
 | `.status` | owner | statuses received while the bot was online |
 | `.sessions` | owner | every number ever linked, with country and traffic |
+| `.intro` | owner | send the fixed Nexus introduction into the current chat |
 
 **Watching** — passive, all toggleable via `.watch`
 
@@ -105,7 +106,7 @@ unless the sender is in `OWNER_JIDS`.
 |---|---|---|
 | `.antidelete [on\|off\|media on\|off\|list]` | owner | deletion alerts |
 | `.edits [n]` | owner | messages edited after sending, with the diff |
-| `.viewonce [n] \| on\|off` | owner | view-once events; media only when WhatsApp delivers it to this linked-device profile |
+| `.viewonce [n] \| on\|off` | owner | captured one-time text and media; media only when WhatsApp delivers it to this linked-device profile |
 | `.presence [n]` | owner | who was online and when |
 | `.groups [n]` | owner | group joins and leaves |
 | `.blocked [jid]` | owner | *suspected* blocks, with the signals behind each guess |

@@ -157,12 +157,21 @@ export class Dashboard {
     this.html = null;
   }
 
-  #tokenMatches(value) {
+  #secretMatches(value, expected) {
     try {
-      return Boolean(value) && crypto.timingSafeEqual(Buffer.from(String(value)), Buffer.from(this.token));
+      return Boolean(value) && crypto.timingSafeEqual(Buffer.from(String(value)), Buffer.from(expected));
     } catch {
+      // timingSafeEqual intentionally throws for unequal byte lengths.
       return false;
     }
+  }
+
+  #tokenMatches(value) {
+    return this.#secretMatches(value, this.token);
+  }
+
+  #sessionMatches(value) {
+    return this.#secretMatches(value, this.sessionToken);
   }
 
   #authed(req) {
@@ -172,7 +181,9 @@ export class Dashboard {
       .split(/;\s*/)
       .find((part) => part.startsWith('nexus_dashboard_session='))
       ?.slice('nexus_dashboard_session='.length);
-    return this.#tokenMatches(cookie) || this.#tokenMatches(req.headers['x-dashboard-token']) || this.#tokenMatches(url.searchParams.get('token'));
+    return this.#sessionMatches(cookie)
+      || this.#tokenMatches(req.headers['x-dashboard-token'])
+      || this.#tokenMatches(url.searchParams.get('token'));
   }
 
 

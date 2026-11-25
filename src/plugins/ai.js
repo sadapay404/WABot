@@ -258,7 +258,7 @@ export default {
         const rows = ctx.db
           .prepare(
             `SELECT sender_jid, text, ts FROM message_cache
-              WHERE chat_jid = ? AND text IS NOT NULL AND text <> ''
+              WHERE chat_jid = ? AND from_me = 0 AND text IS NOT NULL AND text <> ''
               ORDER BY ts DESC LIMIT ?`
           )
           .all(ctx.jid, n)
@@ -323,7 +323,7 @@ export default {
           const row = ctx.db
             .prepare(
               `SELECT text FROM message_cache
-                WHERE chat_jid = ? AND text IS NOT NULL AND text <> '' AND id <> ?
+                WHERE chat_jid = ? AND from_me = 0 AND text IS NOT NULL AND text <> '' AND id <> ?
                 ORDER BY ts DESC LIMIT 1`
             )
             .get(ctx.jid, ctx.msg.id || '');
@@ -350,7 +350,7 @@ export default {
         const row = ctx.db
           .prepare(
             `SELECT sender_jid, text FROM message_cache
-              WHERE chat_jid = ? AND text IS NOT NULL AND text <> '' AND id <> ?
+              WHERE chat_jid = ? AND from_me = 0 AND text IS NOT NULL AND text <> '' AND id <> ?
               ORDER BY ts DESC LIMIT 1`
           )
           .get(ctx.jid, ctx.msg.id || '');

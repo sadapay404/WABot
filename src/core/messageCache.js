@@ -6,8 +6,9 @@
  * has to have been captured on the way in.
  *
  * Storage is split by purpose:
- *   • SQLite `message_cache` — inbound forensic records used by delete/edit
- *     recovery and search.
+ *   • SQLite `message_cache` — forensic records used by delete/edit recovery
+ *     and search. In group/community chats it also keeps the linked account's
+ *     own messages, so deleting one of its replies remains recoverable.
  *   • SQLite `conversation_cache` — text from both sides of one-to-one chats,
  *     used only when the owner explicitly asks AI about selected chats.
  *   • in-memory raw map — volatile, TTL'd. Holds the ORIGINAL Baileys object,
@@ -165,18 +166,23 @@ export class MessageCache {
       );
     }
 
-    if (msg.isBot) return; // own messages stay out of the forensic search cache
+    // A community reply authored by the linked account is still a message we
+    // need to recover if that reply is later revoked. Keep group/community
+    // messages regardless of direction; preserve the old DM boundary so the
+    // bot's own direct-chat output does not become a forensic transcript.
+    if (msg.isBot && !msg.isGroup) return;
 
     const kind = cacheKind(raw, msg);
 
     this.db
       .prepare(
         `INSERT INTO message_cache
-           (id, session_jid, chat_jid, chat_jid_alt, sender_jid, kind, text, media_mimetype,
+           (id, session_jid, chat_jid, chat_jid_alt, sender_jid, from_me, kind, text, media_mimetype,
             media_seconds, media_bytes, has_media, view_once, ts)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET
            chat_jid_alt = COALESCE(excluded.chat_jid_alt, message_cache.chat_jid_alt),
+           from_me = excluded.from_me,
            text = excluded.text,
            kind = excluded.kind`
       )
@@ -186,6 +192,7 @@ export class MessageCache {
         chatJid,
         chatJidAlt,
         normalizeJid(msg.sender),
+        raw.key.fromMe || msg.isBot ? 1 : 0,
         kind,
         msg.text || null,
         msg.media?.mimetype || null,

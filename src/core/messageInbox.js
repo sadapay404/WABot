@@ -71,7 +71,7 @@ export class MessageInbox {
     return this.db.prepare(
       `SELECT chat_jid, MAX(chat_jid_alt) AS chat_jid_alt, MAX(ts) AS last_at
          FROM message_cache
-        WHERE chat_jid = ? OR chat_jid_alt = ?
+        WHERE from_me = 0 AND (chat_jid = ? OR chat_jid_alt = ?)
         GROUP BY chat_jid
         ORDER BY last_at DESC
         LIMIT 3`
@@ -85,7 +85,8 @@ export class MessageInbox {
     const safeLimit = Math.max(1, Math.min(Number(limit) || 1, 500));
     return this.db.prepare(
       `SELECT * FROM message_cache
-        WHERE (chat_jid = ? OR (? IS NOT NULL AND chat_jid_alt = ?))
+        WHERE from_me = 0
+          AND (chat_jid = ? OR (? IS NOT NULL AND chat_jid_alt = ?))
         ORDER BY ts DESC
         LIMIT ?`
     ).all(jid, alt, alt, safeLimit).reverse();
@@ -95,7 +96,7 @@ export class MessageInbox {
   recent({ limit = 5 } = {}) {
     const safeLimit = Math.max(1, Math.min(Number(limit) || 1, 500));
     return this.db.prepare(
-      'SELECT * FROM message_cache ORDER BY ts DESC LIMIT ?'
+      'SELECT * FROM message_cache WHERE from_me = 0 ORDER BY ts DESC LIMIT ?'
     ).all(safeLimit).reverse();
   }
 

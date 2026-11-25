@@ -72,8 +72,8 @@ export default {
         const s = vo.stats;
         if (!rows.length) {
           return ctx.reply(
-            `👁️ Nothing captured yet.\n\n_detected ${s.detected} · captured ${s.captured} · ` +
-              `expired ${s.expired} · unavailable ${s.unavailable || 0}_`
+            `👁️ *View-once capture: ${vo.enabled() ? 'ON' : 'OFF'}*\n\n` +
+              `_detected ${s.detected} · captured ${s.captured} · expired ${s.expired} · unavailable ${s.unavailable || 0}_`
           );
         }
 
@@ -82,11 +82,15 @@ export default {
           '',
           ...rows.map((r) => {
             const when = timeAgo(r.captured_at);
-            const size = r.media_bytes
-              ? ` · ${Math.round(r.media_bytes / 1024)} KB`
-              : ' · no media bytes';
-            const state = r.forwarded ? '✅' : '⚠️';
-            return `${state} *${r.sender_name || r.sender_phone || 'unknown'}* ${when} — ${r.kind}${size}` +
+            const capturedText = r.kind === 'text' && Boolean(String(r.caption || '').trim());
+            const size = capturedText
+              ? ' · captured text'
+              : r.media_bytes
+                ? ` · ${Math.round(r.media_bytes / 1024)} KB`
+                : ' · no media bytes';
+            const outcome = r.status || (r.media_bytes || capturedText ? 'captured' : 'unavailable');
+            const state = r.forwarded || capturedText || outcome === 'captured' ? '✅' : '⚠️';
+            return `${state} *${r.sender_name || r.sender_phone || 'unknown'}* ${when} — ${r.kind}${size} · ${outcome}` +
               (r.caption ? `\n  > ${String(r.caption).slice(0, 90)}` : '');
           }),
         ];

@@ -72,7 +72,9 @@ test('halt during a pre-transport typing await prevents a later send', async () 
   raw.sendPresenceUpdate = async (state) => state === 'composing' ? composing : undefined;
   const queue = new OutboundQueue(raw, config({ safety: { ...config().safety, typingIndicator: true } }), quiet);
   queue.attach();
-  const pending = raw.sendMessage(OWNER, { text: 'must not send' });
+  // Self-chat replies intentionally do not simulate typing; use a normal
+  // recipient so the halt races the pre-transport typing await.
+  const pending = raw.sendMessage('15550002222@s.whatsapp.net', { text: 'must not send' });
   await new Promise((resolve) => setImmediate(resolve));
   queue.halt('test');
   release();

@@ -1,18 +1,20 @@
 /**
  * Nexus-WA — view-once capture.
  *
- * When the linked-device session receives the media payload, it is fetched
- * immediately and copied to the account's self-chat. Some companion profiles
- * receive only Baileys' `key.isViewOnce` unavailable marker, with no media
- * payload; those events are recorded and reported, but the missing media cannot
- * be reconstructed by this process.
+ * When the linked-device session receives a one-time payload, media is fetched
+ * immediately and copied to the account's self-chat; one-time text is copied
+ * into the alert itself. Some companion profiles receive only Baileys'
+ * `key.isViewOnce` unavailable marker, with no payload; those events are
+ * recorded and reported, but the missing content cannot be reconstructed by
+ * this process.
  *
  * If the primary phone later replies with `*`, 🤔, or 👀 to the original, the
- * quotedMessage can carry the media key/url. That owner-triggered fallback is
- * handled separately; the bot never downloads arbitrary quoted media.
+ * quotedMessage can carry a media key/url or the one-time text itself. That
+ * owner-triggered fallback is handled separately; the bot never downloads
+ * arbitrary quoted media.
  *
- * Timing matters: the media is fetched the moment it arrives, before anything
- * else touches it, because WhatsApp can invalidate short-lived media URLs.
+ * Timing matters: media is fetched the moment it arrives, before anything else
+ * touches it, because WhatsApp can invalidate short-lived media URLs.
  */
 
 import { normalizeJid, isGroupJid, describeChat } from './jid.js';
@@ -23,6 +25,12 @@ import { describeMedia, mediaIcon } from '../lib/media.js';
 import { alertContext } from '../lib/display.js';
 
 const VIEW_ONCE_RECOVERY_REPLIES = new Set(['*', '🤔', '👀']);
+
+function ownerIdentity(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  return raw.includes('@') ? normalizeJid(raw) : raw.replace(/\D/g, '');
+}
 
 
 export class ViewOnceCapture {
@@ -82,6 +90,17 @@ export class ViewOnceCapture {
     return me ? normalizeJid(me) : null;
   }
 
+  #isOwnerRecovery(raw, msg) {
+    // A reply sent from the linked primary account is always trusted. A spare
+    // configured owner may also perform the exact-token recovery from a group
+    // or DM; this fixes the common controller setup where OWNER_JID is not the
+    // linked account. No unconfigured contact can trigger a quoted download.
+    if (raw?.key?.fromMe === true) return true;
+    const identities = [msg?.sender, msg?.senderAlt].map(ownerIdentity).filter(Boolean);
+    const owners = (this.config?.safety?.ownerJids || []).map(ownerIdentity).filter(Boolean);
+    return owners.some((owner) => identities.includes(owner));
+  }
+
   enabled() {
     return flag(this.db, 'viewonce.enabled', true);
   }
@@ -108,10 +127,10 @@ export class ViewOnceCapture {
     if (inFlightKey && this.inFlight.has(inFlightKey)) return null;
 
     const existing = stanzaId ? this.#existing(stanzaId) : null;
-    // A replayed marker or media upsert has already been recorded/delivered.
-    // The sole exception is the owner's explicit quoted-media recovery below,
-    // which is allowed to upgrade a marker-only row to captured media.
-    if (existing && (!recovery || Number(existing.media_bytes) > 0)) return null;
+    // A replayed marker or payload upsert has already been recorded/delivered.
+    // The sole exception is the owner's explicit quoted recovery, which may
+    // upgrade a marker-only row to captured media or text.
+    if (existing && (!recovery || Number(existing.media_bytes) > 0 || this.#hasCapturedText(existing))) return null;
 
     if (inFlightKey) this.inFlight.add(inFlightKey);
     try {
@@ -120,7 +139,10 @@ export class ViewOnceCapture {
       // messages.upsert normally linked this pair already; passing it here also
       // makes direct view-once handling display a supplied PN alias immediately.
       const profile = this.contacts.profile(msg.sender, msg.senderAlt);
-      const kind = msg.media?.type || 'unknown';
+      // WhatsApp implements one-time text as ExtendedTextMessage.viewOnce;
+      // unlike one-time media it has no `msg.media` payload to download.
+      const hasTextPayload = Boolean(msg.viewOnceText || (!msg.media && msg.text));
+      const kind = msg.media?.type || (hasTextPayload ? 'text' : 'unknown');
       const mimetype = msg.media?.mimetype || null;
       const chatLabel = describeChat(msg.jid, { myJid: this.selfJid() });
 
@@ -141,19 +163,25 @@ export class ViewOnceCapture {
         error: null,
       };
 
-      // Fetch immediately while WhatsApp still serves the media URL.
+      // Fetch immediately while WhatsApp still serves the media URL. One-time
+      // text is already present in the encrypted message payload, so it is
+      // captured directly and never sent through a media downloader.
       let buffer = null;
-      if (!msg.media) {
+      if (hasTextPayload) {
+        record.status = 'captured';
+        this.stats.captured++;
+        this.logger.info(`view-once text captured (${record.caption.length} characters)`);
+      } else if (!msg.media) {
         const withheld = raw?.key?.isViewOnce === true;
         record.status = withheld ? 'unavailable' : 'empty';
         record.error = withheld
-          ? 'Baileys received an unavailable view-once marker without media'
-          : 'view-once message carried no media payload';
+          ? 'Baileys received an unavailable view-once marker without content'
+          : 'view-once message carried no content payload';
         this.stats[withheld ? 'unavailable' : 'empty']++;
         this.logger.warn(
           withheld
-            ? `view-once ${msg.id} was marked unavailable; WhatsApp supplied no media payload`
-            : `view-once ${msg.id} had no media payload`
+            ? `view-once ${msg.id} was marked unavailable; WhatsApp supplied no content payload`
+            : `view-once ${msg.id} had no content payload`
         );
       } else {
         try {
@@ -236,21 +264,20 @@ export class ViewOnceCapture {
 
   async #recoverQuotedReply(raw, msg) {
     // The phone's quotedMessage can carry the media key/url. Require an exact
-    // owner-authored recovery token; never download arbitrary quoted media.
+    // configured-owner recovery token; never download arbitrary quoted media.
     const replyText = String(msg?.text || '').trim();
-    if (!this.enabled() || raw?.key?.fromMe !== true || !VIEW_ONCE_RECOVERY_REPLIES.has(replyText)) return null;
+    if (!this.enabled() || !this.#isOwnerRecovery(raw, msg) || !VIEW_ONCE_RECOVERY_REPLIES.has(replyText)) return null;
 
     const quotedRaw = this.#quotedMessage(raw);
     if (!quotedRaw?.key?.id) return null;
     const quoted = normalize(quotedRaw);
     const markerRecord = this.cache?.getRecord?.(quotedRaw.key.id);
     const wasViewOnce = quoted.viewOnce || Number(markerRecord?.view_once) === 1;
-    if (!wasViewOnce || !quoted.media) return null;
+    const hasRecoverableText = Boolean(quoted.viewOnceText || (!quoted.media && quoted.text));
+    if (!wasViewOnce || (!quoted.media && !hasRecoverableText)) return null;
 
-    const alreadyCaptured = this.db
-      .prepare('SELECT 1 FROM view_once WHERE stanza_id = ? AND media_bytes > 0 LIMIT 1')
-      .get(quotedRaw.key.id);
-    if (alreadyCaptured) return null;
+    const existing = this.#existing(quotedRaw.key.id);
+    if (existing && (Number(existing.media_bytes) > 0 || this.#hasCapturedText(existing))) return null;
 
     this.logger.info('owner requested view-once recovery from a quoted phone reply');
     return this.onMessage(quotedRaw, { ...quoted, viewOnce: true }, { recovery: true });
@@ -258,8 +285,12 @@ export class ViewOnceCapture {
 
   #existing(stanzaId) {
     return this.db
-      .prepare('SELECT id, media_bytes FROM view_once WHERE stanza_id = ? AND session_jid = ? ORDER BY id DESC LIMIT 1')
+      .prepare('SELECT id, media_bytes, kind, caption FROM view_once WHERE stanza_id = ? AND session_jid = ? ORDER BY id DESC LIMIT 1')
       .get(stanzaId, this.selfJid() || '');
+  }
+
+  #hasCapturedText(record) {
+    return record?.kind === 'text' && Boolean(String(record.caption || '').trim());
   }
 
   #persist(r) {
@@ -276,7 +307,7 @@ export class ViewOnceCapture {
           .prepare(
             `UPDATE view_once SET chat_jid = ?, sender_jid = ?, sender_name = ?, sender_phone = ?,
                sender_country = ?, kind = ?, caption = ?, media_path = ?, media_bytes = ?,
-               mimetype = ?, captured_at = ?, forwarded = 0 WHERE id = ?`
+               mimetype = ?, status = ?, error = ?, captured_at = ?, forwarded = 0 WHERE id = ?`
           )
           .run(
             r.chatJid,
@@ -289,6 +320,8 @@ export class ViewOnceCapture {
             r.mediaPath,
             r.mediaBytes,
             r.mimetype,
+            r.status,
+            r.error,
             r.at,
             existing.id
           );
@@ -299,9 +332,9 @@ export class ViewOnceCapture {
         .prepare(
           `INSERT INTO view_once
              (stanza_id, session_jid, chat_jid, sender_jid, sender_name, sender_phone,
-              sender_country, kind, caption, media_path, media_bytes, mimetype,
+              sender_country, kind, caption, media_path, media_bytes, mimetype, status, error,
               captured_at, forwarded)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)`
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`
         )
         .run(
           r.stanzaId,
@@ -316,6 +349,8 @@ export class ViewOnceCapture {
           r.mediaPath,
           r.mediaBytes,
           r.mimetype,
+          r.status,
+          r.error,
           r.at
         );
     } catch (err) {
@@ -391,7 +426,11 @@ export function formatViewOnce(r) {
   }));
   lines.push('');
 
-  if (r.status === 'captured' && r.mediaBytes) {
+  if (r.kind === 'text' && r.caption) {
+    lines.push('📝 *Text*');
+    for (const line of String(r.caption).split('\n')) lines.push(`> ${line}`);
+    lines.push('🔒 _Captured one-time text is shown above._');
+  } else if (r.status === 'captured' && r.mediaBytes) {
     if (r.caption) {
       lines.push('📝 *Caption*');
       for (const line of String(r.caption).split('\n')) lines.push(`> ${line}`);

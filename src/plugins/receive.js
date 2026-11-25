@@ -1,13 +1,13 @@
 import { resolveRecipient } from '../core/scheduleWizard.js';
-import { jidToPhone, normalizeJid } from '../core/jid.js';
-import { describeMedia } from '../lib/media.js';
-import { chatTag, dateTime12, DEFAULT_TZ } from '../lib/display.js';
+import { isGroupJid, isNewsletterJid, jidToPhone, normalizeJid } from '../core/jid.js';
+import { describeMedia, mediaIcon } from '../lib/media.js';
+import { dateTime12, DEFAULT_TZ } from '../lib/display.js';
 
 const DEFAULT_COUNT = 5;
 const MAX_RECENT = 50;
 const MAX_UNREAD = 100;
 const MAX_UNREAD_CHATS = 50;
-const MAX_MEDIA_FORWARD = 20;
+const MAX_MEDIA_FORWARD = 5;
 const MAX_MEDIA_BYTES = 16 * 1024 * 1024;
 const MAX_TEXT = 320;
 
@@ -30,26 +30,23 @@ function chatLabel(ctx, jid, alias = null) {
   const normalized = normalizeJid(jid);
   const primary = ctx.bot?.contacts?.displayName(normalized);
   const alternate = alias ? ctx.bot?.contacts?.displayName(alias) : null;
-  const rawName = primary?.source !== 'jid'
-    ? primary?.name
-    : alternate?.source !== 'jid'
-      ? alternate?.name
-      : primary?.name || normalized;
+  const named = primary?.source && primary.source !== 'jid'
+    ? primary.name
+    : alternate?.source && alternate.source !== 'jid'
+      ? alternate.name
+      : null;
+
+  // Group subjects are not retained in message_cache. A bare numeric group JID
+  // is an implementation detail, not a useful label in an owner-facing report.
+  if (isGroupJid(normalized)) return named || 'Group chat';
+  if (isNewsletterJid(normalized)) return named || 'Channel';
+  if (named) return named;
   const phone = jidToPhone(normalized) || jidToPhone(alias);
-  const name = phone && rawName === normalized ? `+${phone}` : rawName;
-  return phone && !String(name).includes(phone) ? `${name} (+${phone})` : name;
+  return phone ? `+${phone}` : 'Direct chat';
 }
 
 function timestampLabel(epoch, timeZone) {
   return dateTime12(epoch, timeZone || DEFAULT_TZ);
-}
-
-function messageType(record) {
-  const kind = String(record?.kind || 'unknown');
-  const label = ['image', 'video', 'audio', 'document', 'sticker'].includes(kind)
-    ? describeMedia(record)
-    : OTHER_TYPES[kind] || kind.replaceAll('_', ' ');
-  return `${record?.view_once ? 'view-once ' : ''}${label}`;
 }
 
 function compact(value, max = MAX_TEXT) {
@@ -58,24 +55,37 @@ function compact(value, max = MAX_TEXT) {
   return `${text.slice(0, max - 1)}…`;
 }
 
-function describeRecord(record, index, timeZone, tag = null) {
-  const pieces = [`${index + 1}. ${timestampLabel(record.ts, timeZone)}`, ...(tag ? [tag] : []), messageType(record)];
+function bytesLabel(value) {
+  const size = Number(value);
+  if (!Number.isFinite(size) || size <= 0) return null;
+  return size < 1024 * 1024 ? `${Math.ceil(size / 1024)} KB` : `${(size / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function mediaDetails(record) {
+  const kind = String(record?.kind || 'unknown');
+  const label = ['image', 'video', 'audio', 'document', 'sticker'].includes(kind)
+    ? `${mediaIcon(kind)} ${describeMedia(record)}`
+    : `▫️ ${OTHER_TYPES[kind] || kind.replaceAll('_', ' ')}`;
+  const parts = [label];
   if (record.media_seconds != null && Number(record.media_seconds) > 0) {
-    pieces.push(`${Math.floor(Number(record.media_seconds))} sec`);
+    parts.push(`${Math.floor(Number(record.media_seconds))}s`);
   }
-  if (record.media_bytes != null && Number(record.media_bytes) > 0) {
-    const size = Number(record.media_bytes);
-    pieces.push(size < 1024 * 1024 ? `${Math.ceil(size / 1024)} KB` : `${(size / 1024 / 1024).toFixed(1)} MB`);
-  }
-  const lines = [`${pieces.join(' · ')}`];
-  if (record.view_once) lines.push('   _Unavailable because ViewOnce_');
-  if (record.text) lines.push(`   ${compact(record.text)}`);
-  else if (!record.has_media) lines.push('   _No readable text in the local cache._');
+  const size = bytesLabel(record.media_bytes);
+  if (size) parts.push(size);
+  return parts.join(' · ');
+}
+
+function describeRecord(record, index, timeZone, { chat = null, showChat = false } = {}) {
+  const lines = [`*${index + 1}.${showChat && chat ? ` ${chat}` : ''}*`, `🕒 ${timestampLabel(record.ts, timeZone)}`];
+  if (record.has_media) lines.push(mediaDetails(record));
+  if (record.view_once) lines.push('🔒 View-once media · unavailable');
+  if (record.text) lines.push(`📝 ${compact(record.text)}`);
+  else if (!record.has_media) lines.push('📝 _No readable content retained_');
   return lines;
 }
 
 function mediaCaption(record, chatName, timeZone) {
-  return `Received from ${chatName} · ${timestampLabel(record.ts, timeZone)} · ${messageType(record)}`;
+  return `${chatName} · ${timestampLabel(record.ts, timeZone)} · ${describeMedia(record)}`;
 }
 
 function mediaContent(record, buffer, inbox, caption) {
@@ -102,13 +112,12 @@ function parseCount(value, fallback, maximum) {
 
 function usage() {
   return [
-    '*Read-only message receiver*',
-    '`.receive` — latest 5 cached inbound messages from all chats (`.receive 10` for more)',
-    '`.receive Ayesha Khan 5` — latest 5 cached inbound messages from an exact saved name, with media',
-    '`.receive 03001234567 5` — latest 5 cached inbound messages from a direct chat, with media',
-    '`.recieve unread` — chats with a WhatsApp-synced unread count (cached previews are not individually verified unread)',
-    'Unread mode never forwards media because WhatsApp does not identify unread message IDs. Add `--text-only` to any direct-chat lookup.',
-    'Results and retrieved media are returned in the owner chat where you run the command. The command does not call WhatsApp’s read-receipt API; blue-tick behavior is not guaranteed.',
+    '📥 *Receive*',
+    '',
+    '`.receive [count]` — latest cached messages',
+    '`.receive <phone | saved name> [count]` — one direct chat',
+    '`.receive unread [count]` — chat-level unread preview',
+    'Add `--text-only` to skip media retrieval.',
   ].join('\n');
 }
 
@@ -133,7 +142,7 @@ async function retrieveAttachments(ctx, items, textOnly) {
   let attempted = 0;
   for (const item of items) {
     const record = item.record;
-    if (record.view_once) continue; // shown as 'Unavailable because ViewOnce'
+    if (record.view_once) continue; // rendered as unavailable in the summary
     if (!record.has_media) continue;
     if (Number(record.media_bytes) > MAX_MEDIA_BYTES) {
       tooLarge++;
@@ -169,42 +178,43 @@ async function retrieveAttachments(ctx, items, textOnly) {
   return { attachments, unavailable, capped, tooLarge };
 }
 
-function formatResults({ title, items, timeZone, unread = false, unknown = 0, omitted = 0, omittedMessages = 0, messageCap = MAX_UNREAD, media = {} }) {
-  const lines = [title];
-  if (unread) {
-    lines.push('Unread status is chat-level and comes from WhatsApp’s synced unreadCount; cached messages are not individually identified as unread. The previews below are the latest locally cached inbound messages, not confirmed unread messages.');
-    lines.push('Media is not attached in unread mode because WhatsApp did not identify the exact unread message IDs. Use `.receive <phone> <count>` to inspect a chat and available media explicitly.');
-  }
-  lines.push('');
+function formatResults({ title, subtitle, items, timeZone, unread = false, unknown = 0, omitted = 0, omittedMessages = 0, media = {}, showChat = false }) {
+  const lines = [title, subtitle];
+  if (unread) lines.push('', '_Unread counts are chat-level; previews are not individually verified._');
+
+  let index = 0;
   for (const item of items) {
-    if (item.chatHeader) {
-      lines.push(`*${item.chatTag || item.chatLabel}* — WhatsApp reports ${item.unreadCount} unread message(s) in this chat; showing ${item.records.length} latest cached inbound preview(s), not individually marked unread.`);
-    }
     const records = item.records || [item.record];
-    let fallbackIndex = 0;
+    lines.push('');
+    if (item.chatHeader) lines.push(`👁️ *${item.chatLabel}* · ${item.unreadCount} unread`);
+
+    if (!records.length) {
+      lines.push('_No cached preview._');
+      continue;
+    }
+
     for (const record of records) {
-      const index = item.recordIndexes?.get(record.id) ?? fallbackIndex;
-      lines.push(...describeRecord(record, index, timeZone, item.chatTag || null));
-      fallbackIndex++;
+      lines.push(...describeRecord(record, index++, timeZone, {
+        chat: item.chatLabel,
+        showChat: showChat && !item.chatHeader,
+      }));
       const note = item.mediaNotes?.get(record.id);
-      if (note) lines.push(`   ${note}`);
+      if (note) lines.push(note);
+      lines.push('');
     }
-    if (item.chatHeader && records.length === 0) {
-      lines.push('   _No inbound message preview is currently cached for this chat._');
-    }
-    if (item.chatHeader) lines.push('');
   }
-  if (unknown) {
-    lines.push(`_${unknown} chat(s) have an unknown synced unread count and were not labeled unread._`);
-  }
-  if (omitted) lines.push(`_${omitted} unread chat(s) were beyond the ${MAX_UNREAD_CHATS}-chat report cap._`);
-  if (omittedMessages) lines.push(`_WhatsApp reports ${omittedMessages} additional unread message(s) beyond this request’s ${messageCap}-message cap; individual message IDs were not available._`);
-  if (media?.unavailable) lines.push(`_${media.unavailable} media item(s) could not be retrieved from local or temporary cache._`);
-  if (media?.capped) lines.push(`_${media.capped} additional media item(s) omitted; at most ${MAX_MEDIA_FORWARD} are attached per request._`);
-  if (media?.tooLarge) lines.push(`_${media.tooLarge} media item(s) were not fetched or attached because each exceeds the ${Math.round(MAX_MEDIA_BYTES / 1024 / 1024)} MB limit._`);
-  if (media?.textOnly) lines.push('_Text-only mode: media was not opened or forwarded._');
-  lines.push('', 'Read-only cache lookup; no sender chat was opened and no explicit read-receipt API was called.');
-  return lines.join('\n');
+
+  const notices = [];
+  if (unknown) notices.push(`${unknown} chat(s) have an unknown unread state`);
+  if (omitted) notices.push(`${omitted} chat(s) omitted`);
+  if (omittedMessages) notices.push(`${omittedMessages} more unread message(s) not previewed`);
+  if (media?.unavailable) notices.push(`${media.unavailable} media item(s) unavailable`);
+  if (media?.capped) notices.push(`${media.capped} media item(s) omitted after the ${MAX_MEDIA_FORWARD}-file cap`);
+  if (media?.tooLarge) notices.push(`${media.tooLarge} media item(s) exceed ${Math.round(MAX_MEDIA_BYTES / 1024 / 1024)} MB`);
+  if (media?.textOnly) notices.push('text-only · media skipped');
+  if (notices.length) lines.push(`_⚠️ ${notices.join(' · ')}_`);
+
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function directTargetAndCount(args) {
@@ -244,14 +254,10 @@ async function receiveDirect(ctx, requested, count, timeZone, textOnly) {
   const items = records.map((record, index) => ({ record, chatLabel: label, index }));
   const retrieved = await retrieveAttachments(ctx, items, textOnly);
   const mediaNotes = new Map(items.filter((item) => item.mediaNote).map((item) => [item.record.id, item.mediaNote]));
-  const reportItems = records.map((record, index) => ({
-    record,
-    chatLabel: label,
-    recordIndexes: new Map([[record.id, index]]),
-    mediaNotes,
-  }));
+  const reportItems = records.map((record) => ({ record, chatLabel: label, mediaNotes }));
   const report = formatResults({
-    title: `*Last ${records.length} cached inbound message(s) — ${chatTag(chat.chat_jid, label)}*`,
+    title: `📥 *${label}*`,
+    subtitle: `${records.length} cached item(s) · oldest → newest`,
     items: reportItems,
     timeZone,
     media: { ...retrieved, textOnly },
@@ -319,11 +325,8 @@ export default {
         items.push({
           chatHeader: true,
           chatLabel: label,
-          chatTag: chatTag(state.chat_jid, label),
           unreadCount,
           records,
-          recordIndexes: new Map(records.map((record, index) => [record.id, index])),
-          missingCount: Math.max(0, amount - records.length),
         });
       }
       if (!items.length) {
@@ -338,19 +341,16 @@ export default {
       // unread. Keep unread previews text-only; explicit phone selection may
       // forward locally available media for inspection.
       const retrieved = await retrieveAttachments(ctx, flat, true);
-      for (const item of items) {
-        item.mediaNotes = new Map(flat
-          .filter((row) => row.chatLabel === item.chatLabel && row.mediaNote)
-          .map((row) => [row.record.id, row.mediaNote]));
-      }
       const report = formatResults({
-        title: `*Chats with synced unread counts — ${items.length} chat(s); ${flat.length} cached preview(s)*`,
+        title: '📥 *Unread chat preview*',
+        subtitle: `${items.length} chat(s) · ${flat.length} cached item(s)`,
         items,
         timeZone,
         unread: true,
         unknown: inbox.unknownUnreadCount(),
         omitted: Math.max(0, totalUnreadChats - selected.length),
-        media: { ...retrieved, textOnly },
+        omittedMessages,
+        media: { ...retrieved, textOnly: true },
       });
       return sendOwnerReport(ctx, report, retrieved.attachments);
     }
@@ -361,22 +361,19 @@ export default {
       if (!count) return ctx.reply(usage());
       const records = inbox.recent({ limit: count });
       if (!records.length) return ctx.reply('No cached inbound messages yet.');
-      const items = records.map((record, index) => {
-        const label = chatLabel(ctx, record.chat_jid, record.chat_jid_alt);
-        return { record, chatLabel: label, chatTag: chatTag(record.chat_jid, label), index };
-      });
+      const items = records.map((record) => ({
+        record,
+        chatLabel: chatLabel(ctx, record.chat_jid, record.chat_jid_alt),
+      }));
       const retrieved = await retrieveAttachments(ctx, items, textOnly);
       const mediaNotes = new Map(items.filter((item) => item.mediaNote).map((item) => [item.record.id, item.mediaNote]));
       const report = formatResults({
-        title: `*Last ${records.length} cached inbound message(s) — all chats*`,
-        items: items.map((item, index) => ({
-          record: item.record,
-          chatTag: item.chatTag,
-          recordIndexes: new Map([[item.record.id, index]]),
-          mediaNotes,
-        })),
+        title: '📥 *Recent messages*',
+        subtitle: `All chats · ${records.length} cached item(s) · oldest → newest`,
+        items: items.map((item) => ({ ...item, mediaNotes })),
         timeZone: ctx.config?.scheduler?.timezone || DEFAULT_TZ,
         media: { ...retrieved, textOnly },
+        showChat: true,
       });
       return sendOwnerReport(ctx, report, retrieved.attachments);
     }

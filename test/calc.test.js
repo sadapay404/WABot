@@ -42,7 +42,9 @@ test('.calc responds with only a labelled local answer for ordinary arithmetic',
   const { ctx, replies, calls } = context({ text: '12 / 3 + 1', db });
   await calc.execute(ctx);
   assert.deepEqual(calls, []);
-  assert.deepEqual(replies, ['🧮 *Equation Solved--Calc*\n\n5']);
+  assert.deepEqual(replies, [
+    '🧮 Equation Solved Using Calc\n\n❓ *Question*\n12 / 3 + 1\n\n✅ *Answer*\n*5*',
+  ]);
 });
 
 test('.calc falls back to configured AI for algebra and uses AI for --process', async () => {
@@ -51,13 +53,17 @@ test('.calc falls back to configured AI for algebra and uses AI for --process', 
   await calc.execute(algebra.ctx);
   assert.equal(algebra.calls.length, 1);
   assert.match(algebra.calls[0].prompt, /2x \+ 3 = 11/);
-  assert.deepEqual(algebra.replies, ['🧮 *Equation Solved--Calc*\n\nx = 4']);
+  assert.deepEqual(algebra.replies, [
+    '🧮 Equation Solved Using Calc\n\n❓ *Question*\n2x + 3 = 11\n\n✅ *Answer*\n*x = 4*',
+  ]);
 
   const process = context({ text: '2 + 2 --process', db: await getMemoryDb(), complete: '1. Add 2 and 2.\nFinal answer: 4' });
   await calc.execute(process.ctx);
   assert.equal(process.calls.length, 1);
-  assert.match(process.replies[0], /Equation Solved--Calc/);
-  assert.match(process.replies[0], /\*Process\*/);
+  assert.match(process.replies[0], /^🧮 Equation Solved Using Calc/);
+  assert.match(process.replies[0], /❓ \*Question\*\n2 \+ 2/);
+  assert.match(process.replies[0], /✅ \*Answer\*\n\*4\*/);
+  assert.match(process.replies[0], /🧾 \*Process\*/);
   assert.match(process.replies[0], /Final answer: 4/);
 });
 
@@ -67,7 +73,7 @@ test('an AI block never prevents a strictly local calc, but stops AI fallback', 
 
   const local = context({ text: '8 * 7', db });
   await calc.execute(local.ctx);
-  assert.match(local.replies.at(-1), /\n\n56$/);
+  assert.match(local.replies.at(-1), /✅ \*Answer\*\n\*56\*$/);
 
   const algebra = context({ text: 'x + 1 = 4', db, complete: 'x = 3' });
   await calc.execute(algebra.ctx);

@@ -8,6 +8,8 @@ import {
   cleanImageMetadata,
   decodeQr,
   hammingDistanceHex,
+  imageDimensionsFromHeader,
+  MAX_ANALYSIS_BYTES,
   inspectMedia,
   perceptualHash,
 } from '../src/core/forensics.js';
@@ -58,6 +60,17 @@ test('forensics decodes QR content, detects PNG, and creates a stable visual fin
   const hash = await perceptualHash(buffer);
   assert.match(hash, /^[0-9a-f]{16}$/);
   assert.equal(hammingDistanceHex(hash, hash), 0);
+});
+
+test('forensics reads common image dimensions from headers and rejects a pixel bomb before Jimp decodes it', async () => {
+  const png = await qrBuffer();
+  assert.deepEqual(imageDimensionsFromHeader(png), { width: 240, height: 240 });
+
+  const bomb = Buffer.alloc(24);
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(bomb);
+  bomb.writeUInt32BE(100_000, 16);
+  bomb.writeUInt32BE(100_000, 20);
+  await assert.rejects(() => decodeQr(bomb), /pixel/);
 });
 
 test('forensics strips injected JPEG EXIF/XMP-like APP1 bytes without altering image scan data', async () => {
@@ -111,6 +124,21 @@ test('forensics reads Office core properties, macros, and external links', async
   assert.equal(report.document.lastModifiedBy, 'Hamza');
   assert.equal(report.document.macros, true);
   assert.deepEqual(report.document.externalLinks, ['https://example.test/template']);
+});
+
+test('forensics rejects an announced over-limit file before downloading it', async () => {
+  const quoted = {
+    imageMessage: {
+      mimetype: 'image/png', mediaKey: 'a', directPath: '/image',
+      fileLength: String(MAX_ANALYSIS_BYTES + 1),
+    },
+  };
+  const ctx = await commandContext('.md', quoted, Buffer.alloc(0));
+  let downloads = 0;
+  ctx.socket.downloadMediaMessage = async () => { downloads++; return Buffer.alloc(0); };
+  await command('md').execute(ctx);
+  assert.equal(downloads, 0);
+  assert.match(ctx.out[0].text, /25 MB forensic-analysis limit/);
 });
 
 test('.md replies with a neat local report and .md full attaches raw readable fields', async () => {

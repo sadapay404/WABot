@@ -6,6 +6,7 @@
  */
 
 const MEDIA_LABEL = {
+  text: 'text',
   image: 'photo',
   video: 'video',
   audio: 'audio',
@@ -31,6 +32,7 @@ export function describeMedia(record) {
 export function mediaIcon(kind) {
   return (
     {
+      text: '💬',
       image: '📷',
       video: '🎬',
       audio: '🎤',

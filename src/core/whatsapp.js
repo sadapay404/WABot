@@ -134,14 +134,21 @@ export function formatPairingCode(code) {
 }
 
 /**
- * Keep the companion explicitly offline after every (re)connect. WhatsApp
- * suppresses audible notifications on the primary phone while another linked
- * device is considered active; reconnects can otherwise leave that state
- * behind even though `markOnlineOnConnect` is false. This is presence-only:
- * it neither reads messages nor changes phone notification settings.
+ * Baileys refuses global available/unavailable presence when the linked
+ * profile has no display name, logging a warning every time. `markOnlineOnConnect`
+ * already keeps the companion offline in that case, so avoid the redundant call.
+ */
+export function canPublishOwnPresence(socket) {
+  return Boolean(String(socket?.user?.name || '').trim());
+}
+
+/**
+ * Keep the companion explicitly offline after every (re)connect when Baileys
+ * can publish a valid self-presence. This is presence-only: it neither reads
+ * messages nor changes phone notification settings.
  */
 export async function preservePrimaryPhoneNotifications(socket, logger = null) {
-  if (typeof socket?.sendPresenceUpdate !== 'function') return false;
+  if (typeof socket?.sendPresenceUpdate !== 'function' || !canPublishOwnPresence(socket)) return false;
   try {
     await socket.sendPresenceUpdate('unavailable');
     return true;
@@ -269,7 +276,6 @@ export class WhatsAppConnection {
       browser,
       nexusCompanionProfile: companionProfile,
       ...(companionProfile === 'smb_android' ? { nexusCompanionPlatformDisplay: 'Chrome (Ubuntu)' } : {}),
-      printQRInTerminal: !this.config.wa.pairingNumber && !this.config.telegram.enabled,
       markOnlineOnConnect: false,
       emitOwnEvents: false,
       syncFullHistory: false,
@@ -368,8 +374,10 @@ export class WhatsAppConnection {
     const ticket = ++this.retryTicket;
     this.attempt++;
     const delay = immediate ? 0 : backoffDelay(this.attempt);
-    const reconnectLog =
-      delay >= 60_000 && this.attempt >= 6 ? this.logger.warn.bind(this.logger) : this.logger.info.bind(this.logger);
+    // A handful of normal WhatsApp transport resets should not flood a 24/7
+    // console. Escalate only sustained outages; LOG_LEVEL=debug keeps every
+    // individual reconnect available for diagnosis.
+    const reconnectLog = this.attempt >= 6 ? this.logger.warn.bind(this.logger) : this.logger.debug.bind(this.logger);
     reconnectLog(
       `reconnecting source=${source} attempt=${this.attempt} in=${Math.round(delay / 1000)}s${reason ? ` reason=${reason}` : ''}`
     );
@@ -392,6 +400,14 @@ export class WhatsAppConnection {
     const socket = this.socket;
     const previousGeneration = this.generation;
     this.logger.warn(`forcing reconnect source=${source} generation=${previousGeneration} reason=${reason}`);
+    // A second watchdog observation can arrive before the first immediate
+    // timer runs. Retire that timer as well as its ticket; otherwise the old
+    // timer sees a stale ticket and exits, while the new call refuses to
+    // schedule because `reconnectTimer` was still non-null.
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.generation++;
     this.retryTicket++;
     this.#cancelStableOpen();
@@ -509,7 +525,12 @@ export class WhatsAppConnection {
         this.#setState('closed');
         this.queue?.detach?.(socket);
         this.socket = null;
-        this.logger.warn(`connection closed source=transport-close generation=${generation} code=${reason ?? 'none'} action=${action}`);
+        // 428/500/503/515 are recoverable transport resets. Keep their detail
+        // at debug level; a terminal/relogin condition below stays prominent.
+        const closeLog = action === 'restart' || action === 'backoff'
+          ? this.logger.debug.bind(this.logger)
+          : this.logger.warn.bind(this.logger);
+        closeLog(`connection closed source=transport-close generation=${generation} code=${reason ?? 'none'} action=${action}`);
         this.#emit('close', { reason, action, generation, source: 'transport-close' });
 
         if (this.stopped || this.halted) return;

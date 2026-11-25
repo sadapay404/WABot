@@ -101,12 +101,20 @@ test('message.js: detects audio media for the transcribe pipeline', () => {
   assert.match(media.mimetype, /opus/);
 });
 
-test('message.js: recognizes Baileys unavailable and flat view-once markers', () => {
+test('message.js: recognizes Baileys unavailable, media, and text view-once markers', () => {
   const unavailable = normalize({
     key: { remoteJid: OWNER, fromMe: false, id: 'VO-MARKER', isViewOnce: true },
   });
   assert.equal(unavailable.viewOnce, true);
   assert.equal(unavailable.media, null);
+  assert.equal(unavailable.viewOnceText, false);
+
+  const fanoutStub = normalize({
+    key: { remoteJid: OWNER, fromMe: false, id: 'VO-FANOUT' },
+    messageStubParameters: ['view_once_unavailable_fanout'],
+  });
+  assert.equal(fanoutStub.viewOnce, true);
+  assert.equal(fanoutStub.media, null);
 
   const flat = normalize({
     key: { remoteJid: OWNER, fromMe: false, id: 'VO-FLAT' },
@@ -114,6 +122,15 @@ test('message.js: recognizes Baileys unavailable and flat view-once markers', ()
   });
   assert.equal(flat.viewOnce, true);
   assert.equal(flat.media?.type, 'image');
+  assert.equal(flat.viewOnceText, false);
+
+  const onceText = normalize({
+    key: { remoteJid: OWNER, fromMe: false, id: 'VO-TEXT' },
+    message: { extendedTextMessage: { text: 'read this once', viewOnce: true } },
+  });
+  assert.equal(onceText.viewOnce, true);
+  assert.equal(onceText.viewOnceText, true);
+  assert.equal(onceText.text, 'read this once');
 });
 
 test('message.js: parseCommand splits prefix, command and args', () => {
@@ -406,7 +423,8 @@ test('end-to-end: a public command still answers a stranger (no over-blocking)',
   assert.equal(res.status, 0, res.stderr);
   // .ping is ownerOnly:false, so the gate must NOT swallow it.
   assert.match(out, /🎾 \*Pong!\*/);
-  assert.match(out, /you: `guest`/, 'a stranger must not be misidentified as the owner');
+  assert.match(out, /💬 Chat: `direct`/);
+  assert.match(out, /🔐 Access: `standard`/, 'a stranger must not be misidentified as the owner');
 });
 
 test('end-to-end: --list-plugins introspects without opening a transport', () => {
@@ -472,6 +490,6 @@ test('end-to-end: /as targets the given JID and still runs the command', () => {
   const out = stripAnsi(res.stdout);
   assert.equal(res.status, 0, res.stderr);
   assert.match(out, /🎾 \*Pong!\*/, 'the injected command must actually execute');
-  assert.match(out, /you: `guest`/, 'an injected stranger must not be treated as the owner');
-  assert.doesNotMatch(out, /you: `owner`/);
+  assert.match(out, /💬 Chat: `direct`/);
+  assert.match(out, /🔐 Access: `standard`/, 'an injected stranger must not be treated as the owner');
 });

@@ -5,6 +5,7 @@ import { downloadWhatsAppMedia } from '../core/mediaDownloader.js';
 import {
   cleanImageMetadata,
   decodeQr,
+  MAX_ANALYSIS_BYTES,
   documentSummaryLines,
   hammingDistanceHex,
   inspectMedia,
@@ -30,6 +31,13 @@ function cleanFileName(report) {
   return `${parsed.name || 'image'}-clean${parsed.ext || `.${report.detected.ext || 'bin'}`}`;
 }
 
+function declaredBytes(media) {
+  const raw = media?.payload?.fileLength;
+  if (raw == null || raw === '') return null;
+  const bytes = Number(typeof raw === 'object' && typeof raw.toString === 'function' ? raw.toString() : raw);
+  return Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
+}
+
 async function target(ctx) {
   const source = saveSource(ctx.msg);
   if (!source) {
@@ -38,6 +46,11 @@ async function target(ctx) {
   }
   if (source.normalized?.viewOnce) {
     await ctx.reply('⚠️ Media forensics does not bypass WhatsApp view-once media. Reply to ordinary media that is still available in the chat.');
+    return null;
+  }
+  const announcedBytes = declaredBytes(source.media);
+  if (announcedBytes !== null && announcedBytes > MAX_ANALYSIS_BYTES) {
+    await ctx.reply(`⚠️ That file is over the ${Math.round(MAX_ANALYSIS_BYTES / 1024 / 1024)} MB forensic-analysis limit, so it was not downloaded.`);
     return null;
   }
   let buffer;
@@ -144,7 +157,7 @@ export default {
   category: 'forensics',
   commands: [
     {
-      name: 'md', aliases: ['metadata', 'xray'], ownerOnly: false,
+      name: 'md', aliases: ['metadata', 'xray'], ownerOnly: true,
       description: 'Reveal embedded metadata from a replied-to file; add full for every readable field',
       usage: 'Reply to media with .md [full]',
       async execute(ctx) {
@@ -161,7 +174,7 @@ export default {
       },
     },
     {
-      name: 'where', aliases: ['gps', 'geotag'], ownerOnly: false,
+      name: 'where', aliases: ['gps', 'geotag'], ownerOnly: true,
       description: 'Show a map link only when an image has embedded GPS coordinates',
       usage: 'Reply to an image with .where',
       async execute(ctx) {
@@ -172,13 +185,13 @@ export default {
       },
     },
     {
-      name: 'file', aliases: ['filexray'], ownerOnly: false,
+      name: 'file', aliases: ['filexray'], ownerOnly: true,
       description: 'Compare a file name/type with its actual binary signature',
       usage: 'Reply to any file with .file',
       async execute(ctx) { const item = await target(ctx); if (item) await ctx.reply(fileSummary(item.report)); },
     },
     {
-      name: 'docxray', aliases: ['docmeta', 'pdfxray'], ownerOnly: false,
+      name: 'docxray', aliases: ['docmeta', 'pdfxray'], ownerOnly: true,
       description: 'Read PDF and Office document properties, links, and macro markers',
       usage: 'Reply to a PDF or Office document with .docxray',
       async execute(ctx) {
@@ -188,19 +201,19 @@ export default {
       },
     },
     {
-      name: 'videoxray', aliases: ['vmeta'], ownerOnly: false,
+      name: 'videoxray', aliases: ['vmeta'], ownerOnly: true,
       description: 'Read video container, codec, tracks, timestamps, and tags',
       usage: 'Reply to a video with .videoxray',
       async execute(ctx) { const item = await target(ctx); if (item) await ctx.reply(videoSummary(item.report)); },
     },
     {
-      name: 'audioxray', aliases: ['ameta'], ownerOnly: false,
+      name: 'audioxray', aliases: ['ameta'], ownerOnly: true,
       description: 'Read audio/voice codec, duration, tags, and technical details',
       usage: 'Reply to audio with .audioxray',
       async execute(ctx) { const item = await target(ctx); if (item) await ctx.reply(audioSummary(item.report)); },
     },
     {
-      name: 'qr', aliases: ['decodeqr'], ownerOnly: false,
+      name: 'qr', aliases: ['decodeqr'], ownerOnly: true,
       description: 'Decode a QR code from a replied-to image or sticker',
       usage: 'Reply to an image/sticker with .qr',
       async execute(ctx) {
@@ -213,7 +226,7 @@ export default {
       },
     },
     {
-      name: 'fingerprint', aliases: ['hash'], ownerOnly: false,
+      name: 'fingerprint', aliases: ['hash'], ownerOnly: true,
       description: 'Create an exact file hash and locally compare image fingerprints',
       usage: 'Reply to any media with .fingerprint',
       async execute(ctx) {
@@ -227,13 +240,13 @@ export default {
       },
     },
     {
-      name: 'timeline', aliases: ['when'], ownerOnly: false,
+      name: 'timeline', aliases: ['when'], ownerOnly: true,
       description: 'Compare readable capture, creation, and modification timestamps',
       usage: 'Reply to media with .timeline',
       async execute(ctx) { const item = await target(ctx); if (item) await ctx.reply(timelineSummary(item.report)); },
     },
     {
-      name: 'clean', aliases: ['stripmeta'], ownerOnly: false,
+      name: 'clean', aliases: ['stripmeta'], ownerOnly: true,
       description: 'Return a JPEG, PNG, or WebP copy with common metadata blocks removed',
       usage: 'Reply to an image with .clean',
       async execute(ctx) {

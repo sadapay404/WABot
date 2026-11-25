@@ -35,10 +35,10 @@ export default {
         const viewOnce = q('SELECT * FROM view_once WHERE captured_at >= ? ORDER BY captured_at DESC', since);
         const edits = q('SELECT * FROM message_edits WHERE edited_at >= ? ORDER BY edited_at DESC', since);
         const groupEvents = q('SELECT * FROM group_events WHERE ts >= ? ORDER BY ts DESC', since);
-        const messages = q('SELECT COUNT(*) AS n FROM message_cache WHERE ts >= ?', since);
+        const messages = q('SELECT COUNT(*) AS n FROM message_cache WHERE from_me = 0 AND ts >= ?', since);
         const busiest = q(
           `SELECT chat_jid, COUNT(*) AS n FROM message_cache
-            WHERE ts >= ? GROUP BY chat_jid ORDER BY n DESC LIMIT 3`,
+            WHERE from_me = 0 AND ts >= ? GROUP BY chat_jid ORDER BY n DESC LIMIT 3`,
           since
         );
         const profileChanges = q('SELECT * FROM profile_events WHERE ts >= ? ORDER BY ts DESC', since);
@@ -70,11 +70,15 @@ export default {
         if (viewOnce.length) {
           lines.push('', `👁️ *${viewOnce.length} view-once events*`);
           for (const v of viewOnce.slice(0, 4)) {
-            const availability = v.media_bytes
-              ? ` · ${Math.round(v.media_bytes / 1024)} KB saved`
-              : ' · no media bytes';
+            const capturedText = v.kind === 'text' && Boolean(String(v.caption || '').trim());
+            const availability = capturedText
+              ? ' · text captured'
+              : v.media_bytes
+                ? ` · ${Math.round(v.media_bytes / 1024)} KB saved`
+                : ' · no media bytes';
+            const outcome = v.status || (v.media_bytes || capturedText ? 'captured' : 'unavailable');
             lines.push(
-              `   • ${v.sender_name || 'unknown'} — ${v.kind}${availability} · ${timeAgo(v.captured_at)}`
+              `   • ${v.sender_name || 'unknown'} — ${v.kind}${availability} · ${outcome} · ${timeAgo(v.captured_at)}`
             );
           }
         }

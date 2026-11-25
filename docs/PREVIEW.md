@@ -57,7 +57,7 @@ you› .ping
      🟢 Status: `online`
      ⚙️ Mode: `DRY-RUN`
      ⏱️ Uptime: `…`
-     🧩 Commands: `56`
+     🧩 Commands: `57`
      🔐 Access: `owner`
      _Estimated from WhatsApp’s inbound timestamp._
 

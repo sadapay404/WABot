@@ -33,7 +33,7 @@ export default {
                 `SELECT m.*, snippet(message_fts, 0, '[', ']', '…', 8) AS snip
                    FROM message_fts
                    JOIN message_cache m ON m.rowid = message_fts.rowid
-                  WHERE message_fts MATCH ?
+                  WHERE message_fts MATCH ? AND m.from_me = 0
                   ORDER BY rank
                   LIMIT ?`
               )
@@ -49,7 +49,7 @@ export default {
           rows = ctx.db
             .prepare(
               `SELECT * FROM message_cache
-                WHERE text LIKE ? ORDER BY ts DESC LIMIT ?`
+                WHERE from_me = 0 AND text LIKE ? ORDER BY ts DESC LIMIT ?`
             )
             .all(like, limit);
         }

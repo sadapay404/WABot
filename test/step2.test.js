@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 
 import { getMemoryDb, getSetting, setSetting } from '../src/database/index.js';
 import { buildConfig } from '../src/config/index.js';
-import { createLogger, summarizeBaileysFailure } from '../src/core/logger.js';
+import { createLogger, summarizeBaileysFailure, isRoutineBaileysNoise } from '../src/core/logger.js';
 import { LogBuffer } from '../src/core/logBuffer.js';
 import {
   normalizeJid,
@@ -25,7 +25,13 @@ import { ContactStore } from '../src/core/contactStore.js';
 import { MessageCache } from '../src/core/messageCache.js';
 import { AntiDelete, extractRevoke, formatDeletion } from '../src/core/antiDelete.js';
 import { OutboundQueue } from '../src/core/outboundQueue.js';
-import { classifyDisconnect, backoffDelay, shouldRequestPairingCode, connectionBrowser, formatPairingCode } from '../src/core/whatsapp.js';
+import {
+  classifyDisconnect,
+  backoffDelay,
+  shouldRequestPairingCode,
+  connectionBrowser,
+  formatPairingCode,
+} from '../src/core/whatsapp.js';
 import { MockWhatsAppSocket } from '../src/core/mockSocket.js';
 import { Dashboard, buildState, flagFor } from '../src/web/dashboard.js';
 import { seedDemoData } from '../src/lib/demoSeed.js';
@@ -405,6 +411,14 @@ test('extractRevoke: messages.update protocolMessage shape', () => {
   assert.equal(id, 'TARGET');
 });
 
+test('extractRevoke: community MessageKey target shape', () => {
+  const id = extractRevoke({
+    key: { remoteJid: '120363000000000000@g.us', id: 'REVOKE-COMMUNITY' },
+    update: { message: { protocolMessage: { type: 0, key: { id: 'COMMUNITY-TARGET' } } } },
+  });
+  assert.equal(id, 'COMMUNITY-TARGET');
+});
+
 test('extractRevoke: messages.upsert protocolMessage shape', () => {
   const id = extractRevoke({
     key: { remoteJid: MOM, id: 'R2' },
@@ -443,7 +457,7 @@ test('formatDeletion: your exact spec — number, saved name, content', () => {
   assert.match(text, /Mom/);
   assert.match(text, /\+12025550188/);
   assert.match(text, /> sorry wrong chat/, 'the deleted content must be quoted');
-  assert.match(text, /United States of America/);
+  assert.doesNotMatch(text, /United States of America/, 'privacy alerts intentionally omit country information');
 });
 
 test('formatDeletion: media is labelled as voice note / photo', () => {
@@ -928,6 +942,14 @@ test('logger: Baileys failure summaries retain status class without exposing err
   assert.equal(summarizeBaileysFailure({ err: new Error('session record rejected') }), '[Baileys failure: encrypted session]');
 });
 
+test('logger: known recoverable Baileys noise is distinguishable from real failures', () => {
+  assert.equal(isRoutineBaileysNoise(['stream errored out']), true);
+  assert.equal(isRoutineBaileysNoise(['failed to decrypt message']), true);
+  assert.equal(isRoutineBaileysNoise(['no name present, ignoring presence update request...']), true);
+  assert.equal(isRoutineBaileysNoise(['connection rejected by policy']), false);
+  assert.equal(isRoutineBaileysNoise([{ err: new Error('stream errored out') }]), false, 'object details stay redacted, not inspected');
+});
+
 test('logBuffer: captures lines from any child logger', () => {
   const buf = new LogBuffer(3).attach();
   const log = createLogger('info');
@@ -959,7 +981,7 @@ class MockWebSocket {
     this.sentOrder = [];
     this.signals = [];
     this.failNext = false;
-    this.user = { id: SELF };
+    this.user = { id: SELF, name: 'Nexus-WA test' };
   }
   async sendMessage(jid, content) {
     if (this.failNext) {

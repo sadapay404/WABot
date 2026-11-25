@@ -13,9 +13,11 @@ import { Jimp } from 'jimp';
 import jsQR from 'jsqr';
 import JSZip from 'jszip';
 
-const MAX_ANALYSIS_BYTES = 25 * 1024 * 1024;
+// The byte limit prevents routine storage/CPU abuse; the dimension limit is
+// separate because a tiny compressed image can expand to an enormous bitmap.
+export const MAX_ANALYSIS_BYTES = 25 * 1024 * 1024;
 const MAX_RAW_FIELDS = 180;
-const MAX_QR_PIXELS = 16_000_000;
+export const MAX_DECODE_PIXELS = 16_000_000;
 
 const MIME_EXTENSIONS = {
   'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -71,6 +73,70 @@ function first(...values) {
 }
 
 function isImage(mime) { return /^image\//i.test(String(mime || '')); }
+
+/**
+ * Read dimensions from common image container headers without decoding pixels.
+ * It is deliberately best-effort: unknown/invalid containers return null and
+ * never get a speculative image decode merely to make a report look fuller.
+ */
+export function imageDimensionsFromHeader(buffer) {
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+  const valid = (width, height) => Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0
+    ? { width, height } : null;
+  if (bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    return valid(bytes.readUInt32BE(16), bytes.readUInt32BE(20));
+  }
+  if (bytes.length >= 10 && (/^GIF8[79]a$/.test(bytes.subarray(0, 6).toString('ascii')))) {
+    return valid(bytes.readUInt16LE(6), bytes.readUInt16LE(8));
+  }
+  if (bytes.length >= 4 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
+    let pos = 12;
+    while (pos + 8 <= bytes.length) {
+      const type = bytes.subarray(pos, pos + 4).toString('ascii');
+      const length = bytes.readUInt32LE(pos + 4);
+      const data = pos + 8;
+      const end = data + length;
+      if (end > bytes.length) return null;
+      if (type === 'VP8X' && length >= 10) return valid(1 + bytes.readUIntLE(data + 4, 3), 1 + bytes.readUIntLE(data + 7, 3));
+      if (type === 'VP8L' && length >= 5 && bytes[data] === 0x2f) {
+        const packed = bytes.readUInt32LE(data + 1);
+        return valid(1 + (packed & 0x3fff), 1 + ((packed >> 14) & 0x3fff));
+      }
+      if (type === 'VP8 ' && length >= 10 && bytes.subarray(data + 3, data + 6).equals(Buffer.from([0x9d, 0x01, 0x2a]))) {
+        return valid(bytes.readUInt16LE(data + 6) & 0x3fff, bytes.readUInt16LE(data + 8) & 0x3fff);
+      }
+      pos = end + (length % 2);
+    }
+    return null;
+  }
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  let pos = 2;
+  while (pos + 4 <= bytes.length) {
+    if (bytes[pos] !== 0xff) return null;
+    while (pos < bytes.length && bytes[pos] === 0xff) pos++;
+    const marker = bytes[pos++];
+    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (pos + 2 > bytes.length) return null;
+    const length = bytes.readUInt16BE(pos);
+    if (length < 2 || pos + length > bytes.length) return null;
+    // Start-of-frame markers except the non-frame Huffman/arithmetic tables.
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker) && length >= 7) {
+      return valid(bytes.readUInt16BE(pos + 3), bytes.readUInt16BE(pos + 5));
+    }
+    pos += length;
+  }
+  return null;
+}
+
+function assertSafeDecodeDimensions(buffer, action) {
+  const dimensions = imageDimensionsFromHeader(buffer);
+  if (!dimensions) throw new Error(`could not safely read image dimensions for ${action}`);
+  if (dimensions.width * dimensions.height > MAX_DECODE_PIXELS) {
+    throw new Error(`image is ${dimensions.width} × ${dimensions.height}; ${action} is limited to ${MAX_DECODE_PIXELS.toLocaleString()} pixels`);
+  }
+  return dimensions;
+}
+
 function isAudioOrVideo(mime, kind) {
   return /^(audio|video)\//i.test(String(mime || '')) || kind === 'audio' || kind === 'video';
 }
@@ -97,6 +163,7 @@ function normalizeExif(raw = {}) {
 }
 
 async function imageDetails(buffer) {
+  const headerDimensions = imageDimensionsFromHeader(buffer);
   let raw = {};
   try {
     raw = await exifr.parse(buffer, {
@@ -108,18 +175,14 @@ async function imageDetails(buffer) {
     }) || {};
   } catch { raw = {}; }
 
-  let dimensions = {
+  const metadataDimensions = {
     width: number(first(raw.ExifImageWidth, raw.ImageWidth, raw.PixelXDimension)),
     height: number(first(raw.ExifImageHeight, raw.ImageHeight, raw.PixelYDimension)),
   };
-  // Exifr reads metadata, but a normal WhatsApp-recompressed image often has
-  // no EXIF. Decoding gives dimensions even in that case.
-  if (!dimensions.width || !dimensions.height) {
-    try {
-      const image = await Jimp.read(buffer);
-      dimensions = { width: image.bitmap.width, height: image.bitmap.height };
-    } catch { /* unsupported image decoder */ }
-  }
+  // Metadata reports must not decode a bitmap merely to discover dimensions:
+  // a small compressed upload can otherwise demand huge memory. Header values
+  // are preferred because EXIF is sender-controlled descriptive metadata.
+  const dimensions = headerDimensions || metadataDimensions;
 
   const latitude = number(first(raw.latitude, raw.GPSLatitude));
   const longitude = number(first(raw.longitude, raw.GPSLongitude));
@@ -280,8 +343,9 @@ export async function inspectMedia(buffer, { media = {}, stanzaId = '' } = {}) {
 }
 
 export async function perceptualHash(buffer) {
+  assertSafeDecodeDimensions(buffer, 'visual fingerprinting');
   const image = await Jimp.read(buffer);
-  if (image.bitmap.width * image.bitmap.height > MAX_QR_PIXELS) throw new Error('image is too large to fingerprint safely');
+  if (image.bitmap.width * image.bitmap.height > MAX_DECODE_PIXELS) throw new Error('decoded image exceeds the fingerprinting pixel limit');
   image.resize({ w: 9, h: 8 }).greyscale();
   const { data, width } = image.bitmap;
   let bits = '';
@@ -304,8 +368,9 @@ export function hammingDistanceHex(a, b) {
 }
 
 export async function decodeQr(buffer) {
+  assertSafeDecodeDimensions(buffer, 'QR scanning');
   const image = await Jimp.read(buffer);
-  if (image.bitmap.width * image.bitmap.height > MAX_QR_PIXELS) throw new Error('image is too large to scan safely');
+  if (image.bitmap.width * image.bitmap.height > MAX_DECODE_PIXELS) throw new Error('decoded image exceeds the QR scanning pixel limit');
   const code = jsQR(image.bitmap.data, image.bitmap.width, image.bitmap.height, { inversionAttempts: 'attemptBoth' });
   return code?.data || null;
 }

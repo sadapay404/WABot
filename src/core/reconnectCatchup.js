@@ -54,6 +54,10 @@ export class ReconnectCatchup {
     this.cooldownMs = Math.max(0, cooldownMs);
     this.recoveryTimer = null;
     this.openEpoch = 0;
+    // Distinguish repeated close events during one outage from a fresh close
+    // after an actual open. The latter must start a new outage window, even if
+    // an older recovery report has not finished failing yet.
+    this.wasOpen = false;
     this.reportTail = Promise.resolve();
   }
 
@@ -72,7 +76,11 @@ export class ReconnectCatchup {
     this.openEpoch++;
     this.#clearTimer();
     const existing = Number(getSetting(this.db, OUTAGE_START_KEY, '0')) || 0;
-    if (!existing) setSetting(this.db, OUTAGE_START_KEY, at);
+    // Do not move the start time for duplicate closes while already offline.
+    // Once an open event occurred, however, a new close is a new outage and
+    // must not be merged back into the preceding one.
+    if (!existing || this.wasOpen) setSetting(this.db, OUTAGE_START_KEY, at);
+    this.wasOpen = false;
   }
 
   onTerminalStop() {
@@ -81,6 +89,7 @@ export class ReconnectCatchup {
   }
 
   async onOpen(_event = {}, at = this.now()) {
+    this.wasOpen = true;
     const start = Number(getSetting(this.db, OUTAGE_START_KEY, '0')) || 0;
     setSetting(this.db, LAST_OPEN_KEY, at);
     if (!start || at < start) return false;

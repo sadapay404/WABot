@@ -79,6 +79,38 @@ test('revoke alerts immediately use a WhatsApp-supplied LID phone alias and owne
   assert.equal(contacts.canonicalJid(lid), pn, 'the observed relationship is durable for later LID-only events');
 });
 
+test('community replies authored by the linked account are cached and recovered when revoked', async () => {
+  const db = await getMemoryDb();
+  const socket = socketSink();
+  const cache = new MessageCache(db, quiet);
+  const contacts = new ContactStore(db, quiet);
+  const community = '120363000000000000@g.us';
+  const original = {
+    key: { remoteJid: community, participant: SPARE, fromMe: true, id: 'COMMUNITY-REPLY' },
+    messageTimestamp: Math.floor(Date.now() / 1_000),
+    message: { extendedTextMessage: { text: 'The actual community reply.' } },
+  };
+
+  cache.store(original, normalize(original), SPARE);
+  assert.equal(
+    cache.getRecord('COMMUNITY-REPLY')?.text,
+    'The actual community reply.',
+    'outgoing community replies must not be excluded from delete recovery'
+  );
+
+  const deleted = new AntiDelete({ socket, db, cache, contacts, registry: null, logger: quiet, config: config() });
+  await deleted.onUpdate({
+    key: { remoteJid: community, participant: SPARE, fromMe: true, id: 'COMMUNITY-REVOKE' },
+    update: {
+      // Some community revokes carry the target in a MessageKey, not stanzaId.
+      message: { protocolMessage: { type: 0, key: { id: 'COMMUNITY-REPLY' } } },
+    },
+  });
+
+  assert.equal(deleted.stats.resolved, 1);
+  assert.match(socket.sent.at(-1).content.text, /The actual community reply\./);
+});
+
 test('delete, edit, and view-once events from a non-owner chat are stored and alerted to the remote owner', async () => {
   const db = await getMemoryDb();
   const socket = socketSink();

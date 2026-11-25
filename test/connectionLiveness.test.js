@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  WhatsAppConnection, classifyDisconnect, livenessAction, preservePrimaryPhoneNotifications, parseBaileysVersionSource,
+  WhatsAppConnection, classifyDisconnect, livenessAction, canPublishOwnPresence, preservePrimaryPhoneNotifications, parseBaileysVersionSource,
   fetchBaileysVersionFromGitHub, SILENCE_MS, CONNECT_STALL_MS, RECONNECT_MAX_DELAY_MS, backoffDelay,
 } from '../src/core/whatsapp.js';
 import { createLogger } from '../src/core/logger.js';
@@ -51,12 +51,23 @@ test('a sustained transport outage cools reconnect attempts to a five-minute cei
   assert.ok(delay <= RECONNECT_MAX_DELAY_MS, `must not exceed the five-minute ceiling, got ${delay}ms`);
 });
 
-test('the companion explicitly becomes unavailable so the primary phone remains notifiable', async () => {
+test('the companion explicitly becomes unavailable only when Baileys has a profile name', async () => {
   const calls = [];
-  assert.equal(await preservePrimaryPhoneNotifications({
+  const named = {
+    user: { id: '15550009999@s.whatsapp.net', name: 'Nexus-WA' },
     async sendPresenceUpdate(...args) { calls.push(args); },
-  }), true);
+  };
+  assert.equal(canPublishOwnPresence(named), true);
+  assert.equal(await preservePrimaryPhoneNotifications(named), true);
   assert.deepEqual(calls, [['unavailable']]);
+
+  const unnamed = {
+    user: { id: '15550009999@s.whatsapp.net' },
+    async sendPresenceUpdate(...args) { calls.push(args); },
+  };
+  assert.equal(canPublishOwnPresence(unnamed), false);
+  assert.equal(await preservePrimaryPhoneNotifications(unnamed), false);
+  assert.equal(calls.length, 1, 'missing profile name must not trigger Baileys warning spam');
   assert.equal(await preservePrimaryPhoneNotifications({}), false);
 });
 

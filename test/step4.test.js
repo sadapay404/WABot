@@ -24,7 +24,7 @@ function rig({ kind = 'http', fetchImpl = null, extra = {}, requestTimeoutMs } =
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nwb-vault-'));
   const sessionDir = path.join(tmp, 'auth');
   fs.mkdirSync(sessionDir, { recursive: true });
-  fs.writeFileSync(path.join(sessionDir, 'creds.json'), '{"noiseKey":"TOP-SECRET-KEY"}');
+  fs.writeFileSync(path.join(sessionDir, 'creds.json'), '{"testOnlyKey":"TOP-SECRET-KEY"}');
   const dbPath = path.join(tmp, 'nexus.db');
   fs.writeFileSync(dbPath, 'database-bytes');
 
@@ -132,7 +132,7 @@ test('vault: a wiped session directory is restored from the remote', async () =>
   assert.equal(restored, true, 'restore should have happened');
   assert.equal(
     fs.readFileSync(path.join(sessionDir, 'creds.json'), 'utf8'),
-    '{"noiseKey":"TOP-SECRET-KEY"}',
+    '{"testOnlyKey":"TOP-SECRET-KEY"}',
     'credentials came back intact'
   );
   assert.equal(fs.readFileSync(dbPath, 'utf8'), 'database-bytes');
@@ -145,13 +145,13 @@ test('vault: an existing local session is never overwritten by an older remote c
   await vault.push();
 
   // The device has since re-paired; the local copy is now the authoritative one.
-  fs.writeFileSync(path.join(sessionDir, 'creds.json'), '{"noiseKey":"NEWER-LOCAL-SESSION"}');
+  fs.writeFileSync(path.join(sessionDir, 'creds.json'), '{"testOnlyKey":"NEWER-LOCAL-SESSION"}');
 
   const restored = await vault.restoreIfEmpty(true);
   assert.equal(restored, false, 'must refuse to restore over a live session');
   assert.equal(
     fs.readFileSync(path.join(sessionDir, 'creds.json'), 'utf8'),
-    '{"noiseKey":"NEWER-LOCAL-SESSION"}',
+    '{"testOnlyKey":"NEWER-LOCAL-SESSION"}',
     'the working session must be untouched'
   );
   assert.equal(vault.stats.restored, 0);
