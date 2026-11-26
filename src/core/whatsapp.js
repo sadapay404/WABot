@@ -14,7 +14,9 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import QRCode from 'qrcode';
 import { OutboundQueue } from './outboundQueue.js';
 import { normalizeJid } from './jid.js';
 
@@ -127,6 +129,52 @@ export function connectionBrowser(B, config) {
   return config.wa.pairingNumber ? B.Browsers.ubuntu('Chrome') : config.wa.browser;
 }
 
+// A QR is effectively a short-lived login credential. Keep one current PNG in
+// the host user's home directory for a hands-on re-link, never log its value,
+// lock its permissions, and remove it after a short expiry or successful link.
+export const LINKING_QR_FILE_NAME = 'nexus-wa-linking-qr.png';
+export const LINKING_QR_TTL_MS = 70_000;
+
+export function linkingQrFile(homeDir = os.homedir()) {
+  return path.join(homeDir, LINKING_QR_FILE_NAME);
+}
+
+export async function saveLinkingQr(qr, {
+  filePath = linkingQrFile(),
+  qrEncoder = QRCode,
+} = {}) {
+  const value = String(qr || '').trim();
+  if (!value) throw new Error('cannot save an empty linking QR');
+
+  const target = path.resolve(filePath);
+  const directory = path.dirname(target);
+  const temp = path.join(directory, `.${path.basename(target)}.${process.pid}.${Date.now()}.tmp`);
+  const png = await qrEncoder.toBuffer(value, {
+    type: 'png', width: 480, margin: 2, errorCorrectionLevel: 'M',
+  });
+
+  await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+  try {
+    await fs.promises.writeFile(temp, png, { mode: 0o600, flag: 'wx' });
+    await fs.promises.rename(temp, target);
+    // Existing files may have had broader permissions before the atomic rename.
+    await fs.promises.chmod(target, 0o600);
+  } finally {
+    await fs.promises.unlink(temp).catch(() => {});
+  }
+  return target;
+}
+
+export async function removeLinkingQr(filePath = linkingQrFile()) {
+  try {
+    await fs.promises.unlink(filePath);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 /** Match the familiar XXXX-XXXX presentation; the code itself is unchanged. */
 export function formatPairingCode(code) {
   const value = String(code ?? '');
@@ -181,6 +229,8 @@ export class WhatsAppConnection {
     this.healthTimer = null;
     this.stableOpenTimer = null;
     this.retryTicket = 0;
+    this.linkingQrPath = linkingQrFile();
+    this.qrExpiryTimer = null;
     // True after a non-retryable failure. The health tick must not revive it.
     this.halted = false;
     // True while a fresh link is waiting for the user to scan or enter a code.
@@ -205,6 +255,24 @@ export class WhatsAppConnection {
     this.stableOpenTimer = null;
   }
 
+  #expireLinkingQr() {
+    clearTimeout(this.qrExpiryTimer);
+    this.qrExpiryTimer = null;
+    return removeLinkingQr(this.linkingQrPath).catch((error) => {
+      this.logger.warn(`could not remove local linking QR: ${error.message}`);
+    });
+  }
+
+  async #saveLinkingQr(qr) {
+    const qrPath = await saveLinkingQr(qr, { filePath: this.linkingQrPath });
+    clearTimeout(this.qrExpiryTimer);
+    this.qrExpiryTimer = setTimeout(() => {
+      this.#expireLinkingQr();
+    }, LINKING_QR_TTL_MS);
+    this.qrExpiryTimer.unref?.();
+    return qrPath;
+  }
+
   #markTerminal(kind, reason) {
     if (this.halted) return;
     this.halted = true;
@@ -212,6 +280,7 @@ export class WhatsAppConnection {
     this.retryTicket++;
     this.awaitingLink = false;
     this.#cancelStableOpen();
+    void this.#expireLinkingQr();
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.logger.error(`terminal-stop kind=${kind} code=${reason ?? 'none'}`);
@@ -489,6 +558,16 @@ export class WhatsAppConnection {
 
       if (qr) {
         this.logger.info(`link requested generation=${generation}`);
+        try {
+          const qrPath = await this.#saveLinkingQr(qr);
+          this.logger.info(`linking QR saved locally: ${qrPath}`);
+        } catch (error) {
+          // Still expose the event to any configured private notifier; a local
+          // filesystem failure must not prevent the user from linking. Remove
+          // any older image so it cannot be mistaken for the refreshed QR.
+          await this.#expireLinkingQr();
+          this.logger.error(`could not save local linking QR: ${error.message}`);
+        }
         this.#emit('qr', qr);
         this.awaitingLink = true;
         if (shouldRequestPairingCode({
@@ -507,6 +586,7 @@ export class WhatsAppConnection {
         if (this.state === 'open') return;
         this.#setState('open');
         this.awaitingLink = false;
+        await this.#expireLinkingQr();
         this.lastFrameAt = Date.now();
         const me = normalizeJid(socket.user?.id || '');
         await preservePrimaryPhoneNotifications(socket, this.logger);
@@ -593,6 +673,7 @@ export class WhatsAppConnection {
     this.retryTicket++;
     this.awaitingLink = false;
     this.#cancelStableOpen();
+    await this.#expireLinkingQr();
     clearTimeout(this.reconnectTimer);
     clearInterval(this.healthTimer);
     this.reconnectTimer = null;

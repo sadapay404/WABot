@@ -70,10 +70,16 @@ const valueOf = (f) => {
 const overrides = {};
 if (has('--dry-run')) overrides.mode = MODES.DRY_RUN;
 if (has('--pairing')) overrides.mode = overrides.mode || MODES.OBSERVE;
-if (has('--qr')) overrides.mode = overrides.mode || MODES.OBSERVE;
 if (valueOf('--pairing')) {
   overrides.mode = MODES.OBSERVE;
   overrides.pairingNumber = valueOf('--pairing');
+}
+if (has('--qr')) {
+  // A scan-only re-link must not request or print a phone-number pairing code,
+  // even when an older .env still contains WA_PAIRING_NUMBER.
+  overrides.mode = MODES.OBSERVE;
+  overrides.pairingNumber = '';
+  overrides.localQrOnly = true;
 }
 
 const config = buildConfig(overrides);
@@ -506,7 +512,7 @@ async function main() {
       await telegram.start();
       if (connection) {
         connection
-          .on('qr', (qr) => telegram.sendQr(qr))
+          .on('qr', (qr) => (config.wa.localQrOnly ? undefined : telegram.sendQr(qr)))
           .on('pairing-code', (code) => telegram.sendPairingCode(code))
           .on('relogin', () =>
             telegram.sendAlert('WhatsApp session invalidated', 'Restart the bot and scan a fresh QR.')

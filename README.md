@@ -21,7 +21,7 @@ cp .env.example .env      # leave NEXUS_MODE=dry-run for now
 
 npm run preview           # interactive console, ZERO WhatsApp connection
 npm run dashboard         # headless + web dashboard on :3000
-npm test                  # 294 tests
+npm test                  # 352 tests
 ```
 
 In the preview console try:
@@ -80,7 +80,9 @@ again. `deploy/termux/setup.sh` does the install; `nexus start` runs it.
 
 [`docs/DEPLOY.md`](docs/DEPLOY.md) covers Docker and bare metal, and explains
 why no free cloud tier can actually run this bot 24/7 — including why Render
-will ask you for a card even though every guide says it will not.
+will ask you for a card even though every guide says it will not. For an
+intentional scan-only re-link that keeps a short-lived QR PNG on the host, see
+[`docs/LOCAL_QR_RELINK.md`](docs/LOCAL_QR_RELINK.md).
 
 ### Commands
 

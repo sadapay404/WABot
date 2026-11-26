@@ -6,6 +6,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { getMemoryDb, getSetting, setSetting } from '../src/database/index.js';
 import { buildConfig } from '../src/config/index.js';
@@ -31,6 +34,9 @@ import {
   shouldRequestPairingCode,
   connectionBrowser,
   formatPairingCode,
+  linkingQrFile,
+  saveLinkingQr,
+  removeLinkingQr,
 } from '../src/core/whatsapp.js';
 import { MockWhatsAppSocket } from '../src/core/mockSocket.js';
 import { Dashboard, buildState, flagFor } from '../src/web/dashboard.js';
@@ -760,10 +766,20 @@ test('pairing profile: defaults to web and preserves the canonical browser for p
   const { Browsers } = await import('@whiskeysockets/baileys');
   const config = buildConfig({ mode: 'dry-run' });
   assert.equal(config.wa.companionProfile, 'web');
+  assert.equal(config.wa.localQrOnly, false);
   assert.deepEqual(config.wa.browser, ['Ubuntu', 'Chrome', '22.04.4']);
 
   config.wa.pairingNumber = '923067607949';
   config.wa.browser = ['Nexus-WA', 'Nexus-WA/0.1.0', '1.0.0'];
+  assert.deepEqual(connectionBrowser({ Browsers }, config), ['Ubuntu', 'Chrome', '22.04.4']);
+});
+
+test('pairing profile: scan-only QR mode remains Web and is local-only', async () => {
+  const { Browsers } = await import('@whiskeysockets/baileys');
+  const config = buildConfig({ mode: 'dry-run', pairingNumber: '', localQrOnly: true });
+  assert.equal(config.wa.pairingNumber, '');
+  assert.equal(config.wa.localQrOnly, true);
+  assert.equal(config.wa.companionProfile, 'web');
   assert.deepEqual(connectionBrowser({ Browsers }, config), ['Ubuntu', 'Chrome', '22.04.4']);
 });
 
@@ -816,6 +832,22 @@ test('pairing code: display groups four-character halves without altering the va
   assert.equal(formatPairingCode('ABCD1234'), 'ABCD-1234');
   assert.equal(formatPairingCode('ABCD'), 'ABCD');
   assert.equal(formatPairingCode(''), '');
+});
+
+test('linking QR: writes one private local PNG and removes it', async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nexus-qr-'));
+  const target = linkingQrFile(dir);
+  const qrEncoder = { toBuffer: async (value) => Buffer.from(`PNG:${value}`) };
+  try {
+    assert.equal(path.basename(target), 'nexus-wa-linking-qr.png');
+    assert.equal(await saveLinkingQr('qr-token-not-logged', { filePath: target, qrEncoder }), target);
+    assert.deepEqual(await fs.promises.readFile(target), Buffer.from('PNG:qr-token-not-logged'));
+    assert.equal((await fs.promises.stat(target)).mode & 0o777, 0o600);
+    assert.equal(await removeLinkingQr(target), true);
+    assert.equal(await removeLinkingQr(target), false, 'removal is safe when an expiry already removed it');
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
 });
 
 // ══════════════════════════════════════════════════════════════════

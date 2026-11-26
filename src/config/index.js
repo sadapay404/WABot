@@ -87,6 +87,9 @@ export function buildConfig(overrides = {}) {
     wa: {
       pairingNumber: String(overrides.pairingNumber ?? process.env.WA_PAIRING_NUMBER ?? '')
         .replace(/[^\d]/g, ''),
+      // --qr is a deliberately local-only scan flow. It prevents QR contents
+      // from being sent to optional remote control panels.
+      localQrOnly: Boolean(overrides.localQrOnly),
       // Opt-in only. smb_android is needed when creating a fresh companion for
       // a WhatsApp Business account; it cannot retrofit an already linked WEB session.
       companionProfile:
