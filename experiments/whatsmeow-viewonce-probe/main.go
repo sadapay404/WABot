@@ -20,6 +20,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	qrcode "github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -34,6 +35,7 @@ const (
 type observation struct {
 	At             string `json:"at"`
 	Result         string `json:"result"`
+	Source         string `json:"source,omitempty"`
 	MediaType      string `json:"media_type,omitempty"`
 	HasMediaKey    bool   `json:"has_media_key,omitempty"`
 	HasDirectPath  bool   `json:"has_direct_path,omitempty"`
@@ -168,47 +170,120 @@ func (p *probe) eventHandler(raw any) {
 			p.record(observation{
 				At:     time.Now().UTC().Format(time.RFC3339),
 				Result: "unavailable_from_server",
+				Source: "direct_once_view",
 				Detail: "WhatsApp supplied no ciphertext/content to this linked companion",
 			})
 			fmt.Println("once-view observation: unavailable from server; no content was supplied")
 		}
 	case *events.Message:
-		if !evt.IsViewOnce {
+		if evt.IsViewOnce {
+			p.recordPayload("direct_once_view", evt.Message, evt.IsViewOnceV2, evt.IsViewOnceV2Extension)
 			return
 		}
-		mediaType, hasKey, hasPath := mediaFacts(evt)
-		result := "payload_missing_media_metadata"
-		detail := "A once-view envelope arrived, but it has no usable media key or direct path"
-		if hasKey && hasPath {
-			result = "usable_payload_received"
-			detail = "A once-view envelope contains the metadata required for a client to download media"
+
+		// A reply-triggered bot receives a normal outgoing reply that may carry a
+		// quoted once-view envelope. Inspect only that envelope's presence and
+		// media metadata; never read the reply text or retrieve the media.
+		quoted := quotedMessage(evt.Message)
+		if quoted == nil {
+			return
 		}
-		p.record(observation{
-			At:            time.Now().UTC().Format(time.RFC3339),
-			Result:        result,
-			MediaType:     mediaType,
-			HasMediaKey:   hasKey,
-			HasDirectPath: hasPath,
-			IsViewOnceV2:  evt.IsViewOnceV2,
-			IsV2Extension: evt.IsViewOnceV2Extension,
-			Detail:        detail,
-		})
-		fmt.Printf("once-view observation: %s\n", result)
+		payload, isV2, isV2Extension, isViewOnce := unwrapQuotedViewOnce(quoted)
+		if !isViewOnce {
+			p.record(observation{
+				At:     time.Now().UTC().Format(time.RFC3339),
+				Result: "reply_quote_missing_view_once_payload",
+				Source: "reply_quote_context",
+				Detail: "A reply quote arrived, but WhatsApp did not include a once-view payload in its quote context",
+			})
+			fmt.Println("once-view observation: reply quote contains no once-view payload")
+			return
+		}
+		p.recordPayload("reply_quote_context", payload, isV2, isV2Extension)
 	}
 }
 
-func mediaFacts(evt *events.Message) (mediaType string, hasKey, hasPath bool) {
-	if evt.Message == nil {
+func (p *probe) recordPayload(source string, message *waE2E.Message, isV2, isV2Extension bool) {
+	mediaType, hasKey, hasPath := mediaFacts(message)
+	result := "payload_missing_media_metadata"
+	detail := "A once-view envelope arrived, but it has no usable media key or direct path"
+	if source == "reply_quote_context" {
+		detail = "A reply quote contained a once-view envelope, but it has no usable media key or direct path"
+	}
+	if hasKey && hasPath {
+		result = "usable_payload_received"
+		detail = "A once-view envelope contains the metadata required for a client to download media"
+		if source == "reply_quote_context" {
+			detail = "A reply quote contained the metadata required for a client to download media"
+		}
+	}
+	p.record(observation{
+		At:            time.Now().UTC().Format(time.RFC3339),
+		Result:        result,
+		Source:        source,
+		MediaType:     mediaType,
+		HasMediaKey:   hasKey,
+		HasDirectPath: hasPath,
+		IsViewOnceV2:  isV2,
+		IsV2Extension: isV2Extension,
+		Detail:        detail,
+	})
+	fmt.Printf("once-view observation (%s): %s\n", source, result)
+}
+
+func quotedMessage(message *waE2E.Message) *waE2E.Message {
+	if message == nil {
+		return nil
+	}
+	if value := message.GetExtendedTextMessage(); value != nil {
+		return value.GetContextInfo().GetQuotedMessage()
+	}
+	if value := message.GetImageMessage(); value != nil {
+		return value.GetContextInfo().GetQuotedMessage()
+	}
+	if value := message.GetVideoMessage(); value != nil {
+		return value.GetContextInfo().GetQuotedMessage()
+	}
+	if value := message.GetAudioMessage(); value != nil {
+		return value.GetContextInfo().GetQuotedMessage()
+	}
+	if value := message.GetDocumentMessage(); value != nil {
+		return value.GetContextInfo().GetQuotedMessage()
+	}
+	return nil
+}
+
+func unwrapQuotedViewOnce(message *waE2E.Message) (payload *waE2E.Message, isV2, isV2Extension, isViewOnce bool) {
+	if message == nil {
+		return nil, false, false, false
+	}
+	if ephemeral := message.GetEphemeralMessage().GetMessage(); ephemeral != nil {
+		message = ephemeral
+	}
+	if value := message.GetViewOnceMessage().GetMessage(); value != nil {
+		return value, false, false, true
+	}
+	if value := message.GetViewOnceMessageV2().GetMessage(); value != nil {
+		return value, true, false, true
+	}
+	if value := message.GetViewOnceMessageV2Extension().GetMessage(); value != nil {
+		return value, true, true, true
+	}
+	return message, false, false, false
+}
+
+func mediaFacts(message *waE2E.Message) (mediaType string, hasKey, hasPath bool) {
+	if message == nil {
 		return "other", false, false
 	}
-	if message := evt.Message.GetImageMessage(); message != nil {
-		return "image", len(message.GetMediaKey()) > 0, message.GetDirectPath() != ""
+	if value := message.GetImageMessage(); value != nil {
+		return "image", len(value.GetMediaKey()) > 0, value.GetDirectPath() != ""
 	}
-	if message := evt.Message.GetVideoMessage(); message != nil {
-		return "video", len(message.GetMediaKey()) > 0, message.GetDirectPath() != ""
+	if value := message.GetVideoMessage(); value != nil {
+		return "video", len(value.GetMediaKey()) > 0, value.GetDirectPath() != ""
 	}
-	if message := evt.Message.GetAudioMessage(); message != nil {
-		return "audio", len(message.GetMediaKey()) > 0, message.GetDirectPath() != ""
+	if value := message.GetAudioMessage(); value != nil {
+		return "audio", len(value.GetMediaKey()) > 0, value.GetDirectPath() != ""
 	}
 	return "other", false, false
 }
