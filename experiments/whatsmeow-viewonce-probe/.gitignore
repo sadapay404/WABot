@@ -1,0 +1,6 @@
+# Local build output and separate whatsmeow test state
+nexus-whatsmeow-once-probe
+*.db
+*.db-*
+linking-qr.png
+latest-observation.json
